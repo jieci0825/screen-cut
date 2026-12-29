@@ -1,0 +1,37 @@
+package host
+
+import (
+	"context"
+
+	"screen-cut/internal/project"
+	"screen-cut/internal/recording"
+	"screen-cut/modules/capture"
+)
+
+type engine struct {
+	native capture.Engine
+}
+
+// Start 将宿主校验过的引用和本次临时文件交给平台。
+func (e engine) Start(sessionID, sourceID, path string) error {
+	// 页面销毁只结束页面请求，后台录制由会话控制。
+	return e.native.Start(context.Background(), capture.Request{
+		SessionID: sessionID,
+		SourceID:  sourceID,
+		Path:      path,
+	})
+}
+
+// Stop 等待系统写入器完成并转换统计单位。
+func (e engine) Stop(sessionID string) (recording.Stats, error) {
+	// 进度和最终统计使用同一数据结构。
+	stats, err := e.native.Stop(context.Background(), sessionID)
+	return recording.Stats(stats), err
+}
+
+// Inspect 读取已经关闭的 MP4，不向前端暴露任意路径读取能力。
+func (e engine) Inspect(path string) (project.Media, error) {
+	// 录屏与导出共用平台回读接口。
+	media, err := e.native.Inspect(context.Background(), path)
+	return project.Media(media), err
+}
