@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -26,12 +25,12 @@ pub struct Recording {
 
 pub enum Message {
     Frame(Picture),
-    Stop(Instant),
+    SetPaused(bool, SyncSender<Stats>),
+    Stop(i64),
 }
 
 pub struct Picture {
     pub timestamp: i64,
-    pub received: Instant,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -43,6 +42,7 @@ pub struct Progress {
     notify: Notify,
     dropped: Arc<AtomicI64>,
     show_keys: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl Progress {
@@ -103,6 +103,7 @@ impl Recording {
             notify,
             dropped: Arc::new(AtomicI64::new(0)),
             show_keys: Arc::new(AtomicBool::new(request.show_keys)),
+            paused: Arc::new(AtomicBool::new(false)),
         };
         // 旧版 Windows 只能沿用默认设置，显式要求隐藏时由采集库检查支持情况。
         let cursor = if request.hide_cursor {
@@ -145,10 +146,21 @@ impl Recording {
         })
     }
 
+    /// 等待编码线程按画面顺序切换时间轴，再把准确的进度交给宿主。
+    pub fn set_paused(&self, paused: bool) -> Result<Stats, Error> {
+        // 控制消息不能像超额画面一样被丢弃，编码线程退出会自动断开应答。
+        let (reply, result) = sync_channel(1);
+        self.queue.send(Message::SetPaused(paused, reply)).map_err(|_| Error::Closed)?;
+        let mut stats = result.recv().map_err(|_| Error::Closed)?;
+        self.progress.paused.store(paused, Ordering::Release);
+        stats.dropped = self.progress.dropped.load(Ordering::Relaxed);
+        Ok(stats)
+    }
+
     /// 停止采集后将结束时刻排在已接收帧之后，并等待写入器。
     pub fn finish(self) -> Result<Stats, Error> {
         // 系统已关闭窗口时仍要等待文件索引写完。
-        let end = Instant::now();
+        let end = media::capture_time();
         self.progress.show_keys.store(false, Ordering::Release);
         if let Err(error) = self.control.stop() {
             self.progress.report(Stats::default(), error.to_string());
@@ -179,7 +191,6 @@ impl Handler {
             return Ok(());
         }
         self.next_frame = Some(next.max(timestamp) + 10_000_000 / 30);
-        let received = Instant::now();
         let (width, height) = (frame.width(), frame.height());
         if width == 0 || height == 0 {
             return Ok(());
@@ -188,6 +199,11 @@ impl Handler {
         // 屏幕配置变化后停止写入，防止沿用错误的坐标或扩大截图范围。
         if self.display_size.is_some_and(|size| size != (width, height)) {
             return Err("显示器尺寸已改变，录制已停止".into());
+        }
+        // 暂停时仍能发现目标失效，但不再读取纹理或争用写入队列。
+        if self.progress.paused.load(Ordering::Acquire) {
+            self.next_frame = None;
+            return Ok(());
         }
         let mut buffer = if let Some(r) = &self.region {
             frame.buffer_crop(r.x as u32, r.y as u32, (r.x + r.width) as u32, (r.y + r.height) as u32)
@@ -204,7 +220,6 @@ impl Handler {
         };
         let picture = Picture {
             timestamp,
-            received,
             width,
             height,
             pixels,

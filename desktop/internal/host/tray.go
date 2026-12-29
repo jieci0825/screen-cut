@@ -12,6 +12,9 @@ import (
 
 const trayID = "screen-cut"
 
+// MyGo 原生菜单按内容确定宽度，在常驻菜单项右侧预留四个数字的宽度。
+const trayMenuPadding = "\u2007\u2007\u2007\u2007"
+
 //go:embed tray.png
 var trayIcon []byte
 
@@ -39,46 +42,72 @@ func (d *Desktop) installTray() error {
 	return nil
 }
 
-// menu 始终只有三个操作，录制期间在原位置提供停止按钮。
+// menu 在录制期间提供暂停或继续，暂停中也可以直接停止。
 func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
-	// 停止只针对打开菜单时的会话，迟到的点击不能停止下一段录制。
-	action := &mygo.MenuItem{
-		ID:    "record",
-		Label: "录制",
-		Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.showRecorder()
-		},
-	}
-	if view.State != recording.Idle {
-		action.Label = "停止并保存"
-		action.Click = func(*mygo.MenuItem, *mygo.Window) {
-			go d.sessions.Stop(view.SessionID)
+	// 采集到首帧后才允许暂停，切换期间等待原生写入器确认。
+	var items []*mygo.MenuItem
+	switch view.State {
+	case recording.Idle:
+		items = append(items, &mygo.MenuItem{
+			ID:    "record",
+			Label: "录制",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.showRecorder()
+			},
+		})
+	case recording.Finishing:
+		items = append(items, &mygo.MenuItem{
+			ID:       "stop",
+			Label:    "正在停止…",
+			Disabled: true,
+		})
+	default:
+		label := "暂停"
+		switch view.State {
+		case recording.Paused:
+			label = "继续录制"
+		case recording.Pausing:
+			label = "正在暂停…"
+		case recording.Resuming:
+			label = "正在恢复…"
 		}
-		if view.State == recording.Finishing {
-			action.Label = "正在保存…"
-			action.Disabled = true
-		}
+
+		// 只控制打开菜单时的会话，迟到的点击不能影响下一次录制。
+		items = append(items, &mygo.MenuItem{
+			ID:       "pause",
+			Label:    label,
+			Disabled: view.State != recording.Recording && view.State != recording.Paused,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.sessions.SetPaused(view.SessionID, view.State == recording.Recording)
+			},
+		}, &mygo.MenuItem{
+			ID:    "stop",
+			Label: "停止",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				go d.sessions.Stop(view.SessionID)
+			},
+		})
 	}
 
 	// 退出走统一的应用收尾流程，不能通过关窗代替。
-	return mygo.NewMenu([]*mygo.MenuItem{
-		action,
-		{
+	return mygo.NewMenu(append(items,
+		&mygo.MenuItem{
 			ID:    "preferences",
-			Label: "偏好设置…",
+			Label: "偏好设置",
+			Badge: trayMenuPadding,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				d.showPreferences()
 			},
 		},
 		mygo.Separator(),
-		{
+		&mygo.MenuItem{
 			ID:    "quit",
 			Label: "退出",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				mygo.App.Quit()
 			},
 		},
-	})
+	))
 }
 
 // updateTray 只在主线程更新菜单，独立于任何 WebView 的生命周期。
@@ -103,8 +132,18 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 			if seconds >= 3600 {
 				elapsed = fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
 			}
-			d.tray.SetTitle(" " + elapsed)
-			d.tray.SetToolTip("正在录制 · " + elapsed + " · " + view.Source)
+			// 暂停时在菜单栏直接标明状态，托盘提示也显示冻结的时长。
+			title, status := elapsed, "正在录制"
+			switch view.State {
+			case recording.Paused, recording.Resuming:
+				status = "已暂停"
+				title = status + " " + elapsed
+			case recording.Finishing:
+				status = "正在停止"
+			}
+			d.tray.SetTitle(" " + title)
+			d.tray.SetToolTip(status + " · " + elapsed + " · " + view.Source)
+			d.tray.SetAccessibilityLabel(mygo.App.Name() + " · " + status + " · " + elapsed)
 		}
 		return
 	}
@@ -112,6 +151,7 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 	// 无论保存是否成功，都先恢复空闲入口，失败时不打开上一份原片。
 	d.tray.SetTitle("")
 	d.tray.SetToolTip(mygo.App.Name())
+	d.tray.SetAccessibilityLabel(mygo.App.Name())
 	_ = d.tray.SetIcon(trayIcon, false)
 	if view.Message != "" {
 		go showIssue("录制未完成", view.Message)
@@ -183,13 +223,12 @@ func (d *Desktop) OpenEditor() error {
 // showEditor 将剪辑器作为单独的常规窗口，关闭时直接销毁播放器。
 func (d *Desktop) showEditor() {
 	showWindow(&d.editor, mygo.WindowOptions{
-		Title:             "剪辑录屏",
-		URL:               "/?view=editor",
-		Width:             880,
-		Height:            720,
-		MinWidth:          700,
-		MinHeight:         590,
-		ContentProtection: true,
+		Title:     "剪辑录屏",
+		URL:       "/?view=editor",
+		Width:     880,
+		Height:    720,
+		MinWidth:  700,
+		MinHeight: 590,
 	})
 }
 

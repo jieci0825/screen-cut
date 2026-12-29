@@ -12,6 +12,12 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 const FRAME_TICKS: i64 = 10_000_000 / 30;
 const REPORT_INTERVAL: Duration = Duration::from_millis(400);
 
+/// 读取与 WGC 的 SystemRelativeTime 同源的 100 纳秒时钟。
+pub(super) fn capture_time() -> i64 {
+    // 画面静止时也能精确确定暂停、继续和停止的时间点。
+    unsafe { MFGetSystemTime() }
+}
+
 struct Runtime;
 
 impl Runtime {
@@ -185,8 +191,9 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
     };
     let _runtime = Runtime::enter().map_err(|e| e.to_string())?;
     let sink = Sink::open(path, &first).map_err(|e| e.to_string())?;
-    let origin = first.timestamp;
-    let start = first.received;
+    let mut origin = first.timestamp;
+    let mut resumed_at = origin;
+    let mut paused_at = None;
     let mut last = sink.fit(first);
     let mut pts = 0;
     let mut submitted = 0;
@@ -201,13 +208,17 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
     // 按 WGC 的真实帧间隔写入。即使画面不动，进度也会按单调时钟推进。
     let mut report_at = Instant::now() + REPORT_INTERVAL;
     let end = loop {
-        // 关闭按键显示时维持原来的等待周期，不读取任何键位。
+        // 暂停期间只等控制命令，不轮询按键或写入静止补帧。
         let mut wait = report_at.saturating_duration_since(Instant::now());
         if keys.is_some() && progress.show_keys() {
             wait = wait.min(Duration::from_millis(8));
         }
-        let message = receiver.recv_timeout(wait);
-        if let Some(overlay) = &mut keys {
+        let message = if paused_at.is_some() {
+            receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(wait)
+        };
+        if let Some(overlay) = keys.as_mut().filter(|_| paused_at.is_none()) {
             if progress.show_keys() && overlay.update(target, sink.width, sink.height).is_err() {
                 progress.keys_failed(stats.clone());
                 keys = None;
@@ -215,6 +226,10 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
         }
         match message {
             Ok(Message::Frame(frame)) => {
+                // 已经进入队列的画面以及恢复后迟到的旧画面都要按采集时间过滤。
+                if paused_at.is_some() || frame.timestamp < resumed_at {
+                    continue;
+                }
                 let next = frame.timestamp - origin;
                 last = sink.fit(frame);
                 submitted = next.max(submitted + 1);
@@ -223,26 +238,44 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
                 stats.frames += 1;
                 pts = next;
             }
+            Ok(Message::SetPaused(paused, reply)) => {
+                // 以暂停时的媒体进度接续下一段，前面的停顿已经包含在零点偏移中。
+                let now = capture_time();
+                let elapsed = paused_at.unwrap_or(now) - origin;
+                if paused && paused_at.is_none() {
+                    paused_at = Some(now);
+                    if let Some(overlay) = &mut keys {
+                        overlay.clear();
+                    }
+                } else if !paused && paused_at.is_some() {
+                    origin = now - elapsed;
+                    resumed_at = now;
+                    paused_at = None;
+                }
+                stats.elapsed_us = elapsed / 10;
+                let _ = reply.send(stats.clone());
+                report_at = Instant::now() + REPORT_INTERVAL;
+            }
             Ok(Message::Stop(time)) => break time,
-            Err(RecvTimeoutError::Disconnected) => break Instant::now(),
+            Err(RecvTimeoutError::Disconnected) => break capture_time(),
             Err(RecvTimeoutError::Timeout) => {
                 // 给在途的窗口画面留一帧时间，键帽补帧不计入源窗口的更新统计。
-                let next = start.elapsed().as_micros() as i64 * 10 - FRAME_TICKS;
+                let next = capture_time() - origin - FRAME_TICKS;
                 if next >= submitted + FRAME_TICKS && keys.as_ref().is_some_and(|overlay| overlay.dirty) {
                     sink.write(&last, next, keys.as_mut()).map_err(|e| e.to_string())?;
                     submitted = next;
                 }
             }
         }
-        if Instant::now() >= report_at {
-            stats.elapsed_us = start.elapsed().as_micros() as i64;
+        if paused_at.is_none() && Instant::now() >= report_at {
+            stats.elapsed_us = (capture_time() - origin) / 10;
             progress.report(stats.clone(), String::new());
             report_at = Instant::now() + REPORT_INTERVAL;
         }
     };
 
     // 保留最后一张静止画面的显示区间，等待封装完成再交还路径。
-    let duration = (end.saturating_duration_since(start).as_micros() as i64 * 10).max(submitted + FRAME_TICKS);
+    let duration = (paused_at.unwrap_or(end) - origin).max(submitted + FRAME_TICKS);
     if duration - submitted > FRAME_TICKS {
         sink.write(&last, duration - FRAME_TICKS, keys.as_mut()).map_err(|e| e.to_string())?;
     }

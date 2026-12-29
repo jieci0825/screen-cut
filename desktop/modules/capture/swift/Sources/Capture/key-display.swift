@@ -80,6 +80,14 @@ import Carbon.HIToolbox
         focusTimer = timer
     }
 
+    /// 暂停时关闭按键监听，继续录制后从新的组合开始。
+    func setPaused(_ paused: Bool) {
+        // 已因系统中断移除的监听器不会被重新启用。
+        guard let tap else { return }
+        CGEvent.tapEnable(tap: tap, enable: !paused)
+        if paused { clear() }
+    }
+
     /// 正常停止和启动失败都要先撤销系统回调。
     func stop() {
         // 主线程串行移除事件源，避免回调访问已释放的会话。

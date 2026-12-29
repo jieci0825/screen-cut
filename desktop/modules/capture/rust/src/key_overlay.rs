@@ -101,8 +101,8 @@ impl KeyOverlay {
     }
 
     /// 键帽消失时需要再写一帧，避免在静止画面中残留。
-    fn clear(&mut self) {
-        // 上一组按键不跨越失焦或淡出边界。
+    pub(super) fn clear(&mut self) {
+        // 上一组按键不跨越失焦、暂停或淡出边界。
         if !self.mask.is_empty() {
             *self = Self {
                 dirty: true,

@@ -13,6 +13,7 @@ import (
 // Engine 只向当前会话的临时文件写入，返回后由宿主提交。
 type Engine interface {
 	Start(sessionID, path string, options StartOptions) error
+	SetPaused(sessionID string, paused bool) (Stats, error)
 	Stop(sessionID string) (Stats, error)
 	Inspect(path string) (project.Media, error)
 }
@@ -47,6 +48,9 @@ const (
 	Idle      = "idle"
 	Starting  = "starting"
 	Recording = "recording"
+	Pausing   = "pausing"
+	Paused    = "paused"
+	Resuming  = "resuming"
 	Finishing = "finishing"
 )
 
@@ -72,6 +76,7 @@ type Snapshot struct {
 type session struct {
 	id      string
 	started time.Time
+	pause   chan bool
 	stop    chan struct{}
 	done    chan struct{}
 	err     error
@@ -139,6 +144,7 @@ func (c *Controller) Start(options StartOptions, name string) (Snapshot, error) 
 		s := &session{
 			id:      rand.Text(),
 			started: time.Now(),
+			pause:   make(chan bool, 1),
 			stop:    make(chan struct{}),
 			done:    make(chan struct{}),
 		}
@@ -169,7 +175,7 @@ func (c *Controller) Update(id string, stats Stats, interruption, warning string
 		if c.current == nil || c.current.id != id || c.view.State == Idle {
 			return
 		}
-		if c.view.State != Finishing && stats.Frames > 0 {
+		if c.view.State != Finishing && c.view.State != Paused && stats.Frames > 0 {
 			if c.view.State == Starting {
 				c.view.StartupUs = time.Since(c.current.started).Microseconds()
 				c.view.State = Recording
@@ -198,10 +204,36 @@ func (c *Controller) applyStats(stats Stats) {
 	}
 }
 
+// SetPaused 只接受当前会话从录制到暂停或从暂停到录制的单次切换。
+func (c *Controller) SetPaused(id string, paused bool) {
+	// 菜单带上点击时的目标状态，重复点击不能撤销刚完成的操作。
+	c.queue <- func() {
+		if c.current == nil || c.current.id != id {
+			return
+		}
+		switch {
+		case paused && c.view.State == Recording:
+			c.view.State = Pausing
+		case !paused && c.view.State == Paused:
+			c.view.State = Resuming
+		default:
+			return
+		}
+		c.current.pause <- paused
+		c.publish()
+	}
+}
+
+// CanStop 允许启动、录制、暂停和切换期间使用同一条收尾路径。
+func (view Snapshot) CanStop() bool {
+	// 空闲和正在收尾的会话都无需再向写入器发命令。
+	return view.State != Idle && view.State != Finishing
+}
+
 // requestStop 保证每个会话只发送一次结束信号。
 func (c *Controller) requestStop() {
 	// 启动过程尚未返回时，录制任务会在启动后立即收尾。
-	if c.view.State == Starting || c.view.State == Recording {
+	if c.view.CanStop() {
 		c.view.State = Finishing
 		close(c.current.stop)
 	}
@@ -216,7 +248,7 @@ func (c *Controller) Stop(id string) error {
 			wait <- nil
 			return
 		}
-		if c.view.State != Finishing && c.view.State != Idle {
+		if c.view.CanStop() {
 			c.requestStop()
 			c.publish()
 		}
@@ -294,7 +326,7 @@ func (c *Controller) record(s *session, options StartOptions) {
 	original, err = pending.Commit(media)
 }
 
-// waitForStop 在录制任务中读取文件大小，并限制无首帧的等待时间。
+// waitForStop 串行执行原生切换和停止命令，定期读取文件大小并检查首帧超时。
 func (c *Controller) waitForStop(s *session, path string) {
 	// 不在原生帧回调、界面线程或状态循环中访问文件。
 	ticker := time.NewTicker(time.Second)
@@ -303,6 +335,31 @@ func (c *Controller) waitForStop(s *session, path string) {
 		select {
 		case <-s.stop:
 			return
+		case paused := <-s.pause:
+			// 停止优先于尚未送达写入器的切换，尤其不能在退出时恢复录制。
+			select {
+			case <-s.stop:
+				return
+			default:
+			}
+			stats, err := c.engine.SetPaused(s.id, paused)
+			c.queue <- func() {
+				if c.current != s || !c.view.CanStop() {
+					return
+				}
+				// 无法确认写入器状态时保留已有内容，避免用户以为已暂停却仍在录制。
+				if err != nil {
+					c.view.Warning = "无法切换录制状态，录制已停止。" + err.Error()
+					c.requestStop()
+				} else {
+					c.applyStats(stats)
+					c.view.State = Recording
+					if paused {
+						c.view.State = Paused
+					}
+				}
+				c.publish()
+			}
 		case <-ticker.C:
 			info, err := os.Stat(path)
 			c.queue <- func() {

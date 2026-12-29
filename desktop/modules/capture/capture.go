@@ -19,6 +19,8 @@ type Engine interface {
 	Subscribe(notify func(update Update)) io.Closer
 	// Start 在原生端重新校验目标和选区并启动采集。
 	Start(ctx context.Context, request Request) error
+	// SetPaused 在写入器切换暂停状态后返回切换时的媒体进度。
+	SetPaused(ctx context.Context, sessionID string, paused bool) (Stats, error)
 	// Stop 排空队列、封装文件并返回最终统计。
 	Stop(ctx context.Context, sessionID string) (Stats, error)
 	// Inspect 用系统媒体接口重新读取视频轨和时长。

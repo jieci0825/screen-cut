@@ -181,6 +181,16 @@ impl Engine for WindowsRecorder {
         Ok(())
     }
 
+    /// 只向当前录制的编码线程发送暂停或继续命令。
+    fn set_paused(&self, _ctx: &Context, session_id: String, paused: bool) -> Result<Stats, Error> {
+        // 旧菜单的请求不能改变新会话的时间轴。
+        let active = self.active.lock().unwrap();
+        let recording = active.as_ref()
+            .filter(|item| item.id == session_id)
+            .ok_or_else(|| Error::other("录制会话已失效"))?;
+        recording.set_paused(paused)
+    }
+
     /// 停止本次捕获并等到编码线程完成封装。
     fn stop(&self, _ctx: &Context, session_id: String) -> Result<Stats, Error> {
         // 核对会话后移出资源，避免持锁等待编码器。

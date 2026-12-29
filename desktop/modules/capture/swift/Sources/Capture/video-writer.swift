@@ -10,10 +10,15 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let audio: AudioMixer?
     private let keys: KeyOverlay?
+    private let filter: SCContentFilter
+    private let configuration: SCStreamConfiguration
     private let sessionID: String
     private let notify: @Sendable (Update) -> Void
     private let interval = CMTime(value: 1, timescale: 30)
-    private var firstTime: CMTime?
+    // 首帧确定零点，每次继续时将零点向后移动本次暂停的时长。
+    private var origin: CMTime?
+    private var pausedAt: CMTime?
+    private var resumedAt = CMTime.zero
     private var stopTime: CMTime?
     private var lastTime = CMTime.invalid
     private var lastSubmitted = CMTime.invalid
@@ -25,10 +30,19 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var keyTimer: DispatchSourceTimer?
 
     /// 使用 HEVC 30 硬件预设，仅开启按键显示时准备合成缓冲区。
-    init(request: Request, width: Int, height: Int, notify: @escaping @Sendable (Update) -> Void) throws {
+    init(
+        request: Request,
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        notify: @escaping @Sendable (Update) -> Void
+    ) throws {
         // 限制关键帧间隔，保持采集和写入的色彩空间一致。
         sessionID = request.sessionID
         self.notify = notify
+        self.filter = filter
+        self.configuration = configuration
+        let width = configuration.width
+        let height = configuration.height
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
@@ -76,7 +90,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     /// 只接收完整画面，编码背压时丢弃超额帧并计数。
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         // 系统空闲消息不包含新画面。
-        guard accepting, type == .screen, sample.isValid,
+        guard accepting, pausedAt == nil, type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                   as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
@@ -85,16 +99,17 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             report(writer.error?.localizedDescription ?? "视频编码中断")
             return
         }
+        // 恢复后仍可能收到暂停期间采集的旧画面，不能计入丢帧或写入文件。
+        let timestamp = hostTime(sample, clock: stream.synchronizationClock)
+        guard timestamp.isNumeric, timestamp >= resumedAt else { return }
+        if let stopTime, timestamp >= stopTime { return }
         guard input.isReadyForMoreMediaData else {
             stats.dropped += 1
             return
         }
 
         // 仅首帧成功后启动统计时钟，关键通知立即发送。
-        let timestamp = hostTime(sample, clock: stream.synchronizationClock)
-        guard timestamp.isNumeric else { return }
-        if let stopTime, timestamp >= stopTime { return }
-        let start = firstTime ?? timestamp
+        let start = origin ?? timestamp
         let pts = timestamp - start
         guard !lastSubmitted.isValid || pts > lastSubmitted else { return }
         guard append(image, at: pts) else { return }
@@ -104,8 +119,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         lastTime = pts
         lastImage = image
-        if firstTime == nil {
-            firstTime = start
+        if origin == nil {
+            origin = start
             do {
                 try audio?.start(at: start)
             } catch {
@@ -129,21 +144,65 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// 首帧之前和停止之后都不接收按键，和画面共用录制时钟。
+    /// 在画面队列上一次性切换画面、按键和两路声音的时间边界。
+    func setPaused(_ paused: Bool) async throws -> Stats {
+        // 在队列中取时，保证此前已写入的画面都位于暂停点之前。
+        try queue.sync {
+            guard accepting, stopTime == nil, let origin, writer.status == .writing else {
+                throw writer.error ?? recordingError("录制已中断。")
+            }
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            let elapsed = (pausedAt ?? now) - origin
+            if paused && pausedAt == nil {
+                pausedAt = now
+                keys?.update([], at: elapsed.seconds)
+                audio?.pause(at: elapsed)
+            } else if !paused && pausedAt != nil {
+                // 用暂停点作为新片段的起点，所有时间戳仍属于同一条媒体时间轴。
+                self.origin = now - elapsed
+                resumedAt = now
+                pausedAt = nil
+                try audio?.start(at: now, offset: elapsed)
+                refreshAfterResume(at: now, offset: elapsed)
+            }
+            stats.elapsedUs = max(0, Int64(elapsed.seconds * 1_000_000))
+            return stats
+        }
+    }
+
+    /// 暂停时切到静止画面后，系统可能不再推送变化帧，恢复时按原选区补取当前画面。
+    private func refreshAfterResume(at time: CMTime, offset: CMTime) {
+        // 不复用暂停期间的样本。正常视频流先到或用户再次暂停时，丢弃迟到的补帧。
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: configuration) { [weak self] sample, _ in
+            guard let self, let image = sample?.imageBuffer,
+                  CVPixelBufferGetWidth(image) == self.configuration.width,
+                  CVPixelBufferGetHeight(image) == self.configuration.height,
+                  CVPixelBufferGetPixelFormatType(image) == self.configuration.pixelFormat else { return }
+            self.queue.async {
+                guard self.accepting, self.stopTime == nil, self.pausedAt == nil, self.resumedAt == time,
+                      self.lastTime < offset, let origin = self.origin, self.input.isReadyForMoreMediaData else { return }
+                let pts = self.lastSubmitted < offset ? offset : CMClockGetTime(CMClockGetHostTimeClock()) - origin
+                if self.append(image, at: pts) { self.lastImage = image }
+            }
+        }
+    }
+
+    /// 只在当前录制片段内接收按键，和画面共用录制时钟。
     func showKeys(_ labels: [String]?) {
         // 只把当前需要绘制的键名交给视频队列。
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         queue.async {
-            guard self.accepting, self.stopTime == nil, let start = self.firstTime, now >= start else { return }
-            self.keys?.update(labels, at: (now - start).seconds)
+            guard self.accepting, self.stopTime == nil, self.pausedAt == nil,
+                  let origin = self.origin, now >= origin, now >= self.resumedAt else { return }
+            self.keys?.update(labels, at: (now - origin).seconds)
         }
     }
 
     /// 真实画面没有及时更新时，用最后一张干净的窗口画面刷新键帽。
     private func refreshKeys() {
         // 为在途的采集帧留出一帧时间，避免补帧抢占实际画面的时间戳。
-        guard accepting, stopTime == nil, let keys, let firstTime, let lastImage else { return }
-        let pts = CMClockGetTime(CMClockGetHostTimeClock()) - firstTime - interval
+        guard accepting, stopTime == nil, pausedAt == nil, let keys, let origin, let lastImage else { return }
+        let pts = CMClockGetTime(CMClockGetHostTimeClock()) - origin - interval
         guard pts >= lastSubmitted + interval, keys.needsFrame(at: pts.seconds),
               input.isReadyForMoreMediaData else { return }
         _ = append(lastImage, at: pts)
@@ -178,10 +237,10 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// 在画面队列中接收音频，不允许声音先于首帧开始。
     func mix(_ sample: CMSampleBuffer, clock: CMClock?, source: AudioMixer.Source) {
-        // 停止前采集、稍后送到的声音仍能参与最后一段混音。
+        // 暂停或停止前采集、稍后送到的声音仍能参与最后一段混音。
         guard accepting, let audio, sample.isValid, sample.dataReadiness == .ready else { return }
         let time = hostTime(sample, clock: clock)
-        if let stopTime, time >= stopTime { return }
+        if let end = pausedAt ?? stopTime, time >= end { return }
         do {
             try audio.mix(sample, at: time, source: source)
         } catch {
@@ -192,9 +251,13 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     /// 在静止画面期间继续写音频，给两路输入留出 200 毫秒的回调时间差。
     private func tick() {
         // 静止期间定期补帧，避免写入器等待视频轨而阻塞音频。补帧不计入有效更新。
-        guard accepting, stopTime == nil, let firstTime else { return }
+        guard accepting, stopTime == nil, let origin else { return }
+        if pausedAt != nil {
+            if writer.status == .failed { report() }
+            return
+        }
         if let audio, writer.status == .writing {
-            let through = CMClockGetTime(CMClockGetHostTimeClock()) - firstTime - CMTime(value: 1, timescale: 5)
+            let through = CMClockGetTime(CMClockGetHostTimeClock()) - origin - CMTime(value: 1, timescale: 5)
             if through - lastSubmitted > CMTime(value: 1, timescale: 2), let lastImage, input.isReadyForMoreMediaData {
                 guard append(lastImage, at: through) else { return }
             }
@@ -231,8 +294,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         guard accepting else { return }
         let interruption = writer.status == .failed ? writer.error?.localizedDescription ?? "编码失败" : reason
         if !interruption.isEmpty { accepting = false }
-        if let firstTime {
-            let elapsed = (stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) - firstTime
+        if let origin {
+            let elapsed = (pausedAt ?? stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) - origin
             stats.elapsedUs = max(0, Int64(elapsed.seconds * 1_000_000))
         }
         notify(Update(sessionID: sessionID, stats: stats, interruption: interruption, warning: warning))
@@ -242,7 +305,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop(at time: CMTime) {
         // 停止等待期间不再按墙钟推进音轨。
         queue.async {
-            self.stopTime = time
+            self.stopTime = self.pausedAt ?? time
             self.keyTimer?.cancel()
             self.timer?.cancel()
         }
@@ -260,22 +323,22 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// 等待最后一帧和 MP4 索引写完，不在主线程等待采集队列。
-    func finish(at stopTime: CMTime) async throws -> Stats {
+    func finish() async throws -> Stats {
         // 停止时用最后一张画面覆盖静止区间，尾帧不计入有效更新数。
         let end = try queue.sync {
             // 很短的录屏也要提示完全没有收到数据的音源。
-            if let audio, firstTime != nil, warning.isEmpty {
+            if let audio, origin != nil, warning.isEmpty {
                 warning = audio.warning(finishing: true)
                 if !warning.isEmpty { report() }
             }
             accepting = false
             keyTimer?.cancel()
             timer?.cancel()
-            guard let firstTime, let lastImage, writer.status == .writing else {
+            guard let origin, let stopTime, let lastImage, writer.status == .writing else {
                 if writer.status == .writing { writer.cancelWriting() }
                 throw writer.error ?? recordingError("未收到有效画面，请确认目标窗口未最小化。")
             }
-            let end = max(lastSubmitted + interval, stopTime - firstTime)
+            let end = max(lastSubmitted + interval, stopTime - origin)
             if end - interval > lastSubmitted, input.isReadyForMoreMediaData {
                 guard append(lastImage, at: end - interval) else {
                     throw writer.error ?? recordingError("无法保存最后一帧。")

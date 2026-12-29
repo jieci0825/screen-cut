@@ -7,12 +7,19 @@ final class AudioMixer {
         case microphone
     }
 
+    // 每段只接收对应采样区间内的声音，暂停期间不分配缓冲区。
+    private struct Segment {
+        let origin: CMTime
+        let start: Int
+        var end: Int?
+    }
+
     static let sampleRate = 48_000
     private static let timescale = CMTimeScale(sampleRate)
     private let input: AVAssetWriterInput
     private let format: AVAudioFormat
     private let gain: Float
-    private var firstFrame: CMTime?
+    private var segments: [Segment] = []
     private var pending: [(sample: CMSampleBuffer, time: CMTime, source: Source)] = []
     private var systemEnd: Int?
     private var microphoneEnd: Int?
@@ -48,33 +55,67 @@ final class AudioMixer {
         writer.add(input)
     }
 
-    /// 首帧写入后，用它的实际采集时间对齐已送达的声音。
-    func start(at time: CMTime) throws {
-        // 只保留与视频时间范围相交的样本，处理完立即归还采集缓冲区。
-        firstFrame = time
+    /// 将首帧或恢复时的主机时间对齐到同一条音轨。
+    func start(at time: CMTime, offset: CMTime = .zero) throws {
+        // 只保留还可能收到迟到音频的区间，已编码的部分无需再次混音。
+        segments.removeAll { ($0.end ?? Int.max) <= cursor }
+        segments.append(Segment(
+            origin: time - offset,
+            start: Int(offset.convertScale(Self.timescale, method: .default).value)
+        ))
+
+        // 首帧之前暂存的声音只在第一次开始时存在。
         defer { pending.removeAll() }
         for packet in pending {
             try mix(packet.sample, at: packet.time, source: packet.source)
         }
     }
 
+    /// 封住当前片段，裁掉已经进入缓冲区却越过暂停点的采样。
+    func pause(at elapsed: CMTime) {
+        // 两路音源使用相同的截止位置，恢复后从这里接着混音。
+        guard let index = segments.indices.last else { return }
+        let end = max(cursor, Int(elapsed.convertScale(Self.timescale, method: .default).value))
+        segments[index].end = end
+        let buffered = max(systemEnd ?? 0, microphoneEnd ?? 0)
+        guard buffered > end else { return }
+        for position in end..<buffered {
+            frames[position % frames.count] = .zero
+        }
+        systemEnd = systemEnd.map { min($0, end) }
+        microphoneEnd = microphoneEnd.map { min($0, end) }
+    }
+
     /// 按采样位置叠加声音，裁掉首帧之前、已写入或同一音源重复的部分。
     func mix(_ sample: CMSampleBuffer, at time: CMTime, source: Source) throws {
         // 画面回调可能晚于同一时刻的声音。等待首帧时只暂存最近的音频包。
-        guard time.isNumeric, sample.numSamples > 0, let description = sample.formatDescription else { return }
-        guard let firstFrame else {
+        guard time.isNumeric, sample.numSamples > 0 else { return }
+        guard !segments.isEmpty else {
             if pending.count == 32 { pending.removeFirst() }
             pending.append((sample, time, source))
             return
         }
 
+        // 以采样时间裁开跨边界的音频包，即使在恢复后才收到也不会混入暂停期间的声音。
+        for segment in segments {
+            let start = Int((time - segment.origin).convertScale(Self.timescale, method: .default).value)
+            let previous = source == .system ? systemEnd : microphoneEnd
+            let first = max(cursor, previous ?? 0, segment.start, start)
+            let end = min(start + sample.numSamples, segment.end ?? Int.max)
+            guard end > first else { continue }
+            try add(sample, at: start, range: first..<end)
+            switch source {
+            case .system: systemEnd = end
+            case .microphone: microphoneEnd = end
+            }
+        }
+    }
+
+    /// 只把有效采样范围内的声音叠加到环形缓冲区。
+    private func add(_ sample: CMSampleBuffer, at start: Int, range: Range<Int>) throws {
         // 限制缓冲区为两秒，不能让异常时间戳覆盖即将编码的声音。
-        let start = Int((time - firstFrame).convertScale(Self.timescale, method: .default).value)
-        let end = start + sample.numSamples
-        let previous = source == .system ? systemEnd : microphoneEnd
-        let first = max(cursor, previous ?? 0, start)
-        guard end > first else { return }
-        guard end <= cursor + frames.count else { throw recordingError("音频缓冲区已满，部分声音可能缺失。") }
+        guard let description = sample.formatDescription else { throw recordingError("无法读取音频格式。") }
+        guard range.upperBound <= cursor + frames.count else { throw recordingError("音频缓冲区已满，部分声音可能缺失。") }
 
         // 系统立体声可能分平面存储，麦克风单声道复制到两侧。读取范围不超过回调生命周期。
         let pcmFormat = AVAudioFormat(cmAudioFormatDescription: description)
@@ -86,16 +127,12 @@ final class AudioMixer {
             let left = channels[0]
             let right = channels[pcmFormat.channelCount > 1 ? 1 : 0]
             let stride = pcm.stride
-            for position in first..<end {
+            for position in range {
                 let index = (position - start) * stride
                 let slot = position % frames.count
                 let mixed = frames[slot] + SIMD2(left[index], right[index]) * gain
                 frames[slot] = mixed.clamped(lowerBound: SIMD2(repeating: -1), upperBound: SIMD2(repeating: 1))
             }
-        }
-        switch source {
-        case .system: systemEnd = end
-        case .microphone: microphoneEnd = end
         }
     }
 

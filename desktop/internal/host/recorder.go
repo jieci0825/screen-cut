@@ -96,7 +96,7 @@ func (d *Desktop) displaysChanged() {
 
 	// 独立窗口不受显示器切换影响，屏幕录制与系统中断走同一收尾流程。
 	view := d.sessions.Snapshot()
-	if view.Options.Mode != "window" && (view.State == recording.Starting || view.State == recording.Recording) {
+	if view.Options.Mode != "window" && view.CanStop() {
 		d.sessions.Update(view.SessionID, recording.Stats{}, "目标显示器已变更，录制已停止。", "")
 	}
 }

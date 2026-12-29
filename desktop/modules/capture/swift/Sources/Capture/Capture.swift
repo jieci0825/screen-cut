@@ -168,7 +168,7 @@ private extension Request {
         let config = try configuration(filter, request: request)
 
         // 文件名只来自宿主。原生启动失败时释放写入器，让 Go 处理未完成记录。
-        let writer = try VideoWriter(request: request, width: config.width, height: config.height, notify: notify)
+        let writer = try VideoWriter(request: request, filter: filter, configuration: config, notify: notify)
         let stream = SCStream(filter: filter, configuration: config, delegate: writer)
         let audio = AudioCapture(writer: writer)
         let keys = request.showKeys ? KeyDisplay(target: keyTarget, writer: writer) : nil
@@ -225,6 +225,16 @@ private extension Request {
         return config
     }
 
+    /// 只切换本次会话的写入状态，保留已经选定的采集范围和设备。
+    func setPaused(sessionID: String, paused: Bool) async throws -> Stats {
+        // 暂停期间不接收按键，恢复时等媒体时钟生效后再开始监听。
+        guard let active, active.id == sessionID else { throw recordingError("录制会话已失效。") }
+        if paused { active.keys?.setPaused(true) }
+        let stats = try await active.writer.setPaused(paused)
+        if !paused { active.keys?.setPaused(false) }
+        return stats
+    }
+
     /// 在停止请求的媒体时刻封尾，系统已断流时仍排空编码器。
     func stop(sessionID: String) async throws -> Stats {
         // 迟到的命令不得释放新一轮采集资源。
@@ -235,7 +245,7 @@ private extension Request {
         active.writer.stop(at: end)
         try? await active.stream.stopCapture()
         await active.audio.stop()
-        return try await active.writer.finish(at: end)
+        return try await active.writer.finish()
     }
 
     /// 重新打开原片或导出文件，确认轨道和时长可读。

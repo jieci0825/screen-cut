@@ -28,6 +28,13 @@ func (e engine) Start(sessionID, path string, options recording.StartOptions) er
 	})
 }
 
+// SetPaused 等待原生写入器确定暂停或继续的时间点。
+func (e engine) SetPaused(sessionID string, paused bool) (recording.Stats, error) {
+	// 托盘和成片共用写入器扣除停顿后的进度。
+	stats, err := e.native.SetPaused(context.Background(), sessionID, paused)
+	return recording.Stats(stats), err
+}
+
 // Stop 等待系统写入器完成并转换统计单位。
 func (e engine) Stop(sessionID string) (recording.Stats, error) {
 	// 进度和最终统计使用同一数据结构。
