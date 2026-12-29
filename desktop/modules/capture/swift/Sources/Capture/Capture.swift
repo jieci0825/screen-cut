@@ -20,6 +20,14 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
     layer == 0 && frame.width >= 32 && frame.height >= 32
 }
 
+private extension Request {
+    /// 画面裁剪与按键显示共用相对于所选显示器的录制范围。
+    var cropRect: CGRect? {
+        guard mode == "region" else { return nil }
+        return CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
+    }
+}
+
 /// 只持有本次枚举的系统窗口和当前采集资源。
 @MainActor final class MacRecorder: Engine {
     private var targets: [String: SCWindow] = [:]
@@ -110,17 +118,14 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
 
     /// 授权结束后重新核对目标，来源失效时绝不自动改录整屏。
     func start(request: Request) async throws {
-        // 录制按键只在指定窗口模式下可用，不扩大到整个桌面的输入。
+        // 申请可选权限前先确认屏幕录制可用。
         guard active == nil, let notify, CGPreflightScreenCaptureAccess() else {
             throw recordingError("请检查屏幕录制权限并重新选择目标。")
-        }
-        guard !request.showKeys || request.mode == "window" else {
-            throw recordingError("捕捉键盘事件目前仅支持指定窗口。")
         }
 
         // 只为用户主动开启的功能请求权限，授权结束再复核窗口。
         if request.showKeys && !CGPreflightListenEventAccess() && !CGRequestListenEventAccess() {
-            throw recordingError("请在「系统设置 → 隐私与安全性 → 输入监控」中允许本应用并重新打开，或关闭显示按键后重试。")
+            throw recordingError("请在「系统设置 → 隐私与安全性 → 输入监控」中允许本应用并重新打开，或关闭「显示按键」后重试。")
         }
         if request.microphone {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
@@ -130,7 +135,7 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let audioDisplay: SCDisplay?
-        var keyTarget: (pid: pid_t, id: CGWindowID)?
+        let keyTarget: KeyDisplay.Target
         if request.mode == "window" {
             // 只按原进程和窗口编号匹配，保留被其他应用遮挡时的独立窗口采集。
             guard let selected = targets[request.sourceID], let owner = selected.owningApplication,
@@ -139,7 +144,7 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
                   }) else { throw recordingError("目标窗口已关闭或最小化，请重新选择。") }
             filter = SCContentFilter(desktopIndependentWindow: window)
             audioDisplay = content.displays.first
-            if request.showKeys { keyTarget = (owner.processID, window.windowID) }
+            keyTarget = .window(pid: owner.processID, id: window.windowID)
         } else {
             // 显示器的尺寸或缩放变化会使框选位置失效，不能沿用旧坐标。
             guard request.mode == "display" || request.mode == "region",
@@ -155,6 +160,10 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
                 throw recordingError("显示器设置已变更，请重新选择录制范围。")
             }
             audioDisplay = display
+
+            // 前台窗口使用桌面坐标，副屏原点可能为负，选区无需再乘 Retina 倍率。
+            let frame = display.frame
+            keyTarget = .area(request.cropRect?.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame)
         }
         let config = try configuration(filter, request: request)
 
@@ -162,7 +171,7 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         let writer = try VideoWriter(request: request, width: config.width, height: config.height, notify: notify)
         let stream = SCStream(filter: filter, configuration: config, delegate: writer)
         let audio = AudioCapture(writer: writer)
-        let keys = keyTarget.map { KeyDisplay(pid: $0.pid, windowID: $0.id, writer: writer) }
+        let keys = request.showKeys ? KeyDisplay(target: keyTarget, writer: writer) : nil
         do {
             // 画面流与系统声音独立，三种模式使用相同的混音流程。
             try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
@@ -183,10 +192,8 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         // 只允许在所选显示器内截取有效的矩形。
         let config = SCStreamConfiguration()
         var size = filter.contentRect.size
-        if request.mode == "region" {
-            let region = request.region
-            let rect = CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
-            guard region.width >= 32, region.height >= 32, CGRect(origin: .zero, size: size).contains(rect)
+        if let rect = request.cropRect {
+            guard rect.size.width >= 32, rect.size.height >= 32, CGRect(origin: .zero, size: size).contains(rect)
             else { throw recordingError("选区无效，请重新框选。") }
             config.sourceRect = rect
             size = rect.size

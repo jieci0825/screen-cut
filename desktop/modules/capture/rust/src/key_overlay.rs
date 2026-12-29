@@ -1,8 +1,9 @@
-//! 在编码线程绘制当前按下的键。只为前台录制窗口生成键帽，不安装系统钩子。
+//! 在编码线程为录制范围内的前台窗口绘制按键，不安装系统钩子。
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Owned, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -11,8 +12,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_capture::window::Window;
 
+#[derive(Clone, Copy)]
+pub enum KeyTarget {
+    Window(Window, u32),
+    Area(RECT),
+}
+
 #[derive(Default)]
 pub struct KeyOverlay {
+    window: Option<Window>,
     pressed: Vec<VIRTUAL_KEY>,
     displayed: Vec<VIRTUAL_KEY>,
     repeats: u32,
@@ -25,11 +33,15 @@ pub struct KeyOverlay {
 
 impl KeyOverlay {
     /// 只在用户开启按键显示、首帧已到达且目标位于前台时读取当前键位。
-    pub fn update(&mut self, target: Window, width: u32, height: u32) -> Result<()> {
-        // 切到其他窗口后立即清除键帽，无法确认前台窗口时也不读取。
-        if !target_active(target) {
+    pub fn update(&mut self, target: KeyTarget, width: u32, height: u32) -> Result<()> {
+        // 即使两个窗口都在录制范围内，组合键和连按次数也不能跨窗口累计。
+        let Some(window) = active_window(target) else {
             self.clear();
             return Ok(());
+        };
+        if self.window != Some(window) {
+            self.clear();
+            self.window = Some(window);
         }
         let now = Instant::now();
         let mut down = Vec::new();
@@ -54,14 +66,14 @@ impl KeyOverlay {
                 self.released = Some(now);
             } else if down.iter().any(|key| !self.pressed.contains(key)) {
                 // 松开部分按键不覆盖刚才的完整组合，直到下一次按下。
-                if Window::foreground().ok() != Some(target) {
+                if Window::foreground().ok() != Some(window) {
                     self.clear();
                     return Ok(());
                 }
                 self.repeats = if down == self.displayed { self.repeats + 1 } else { 1 };
                 self.displayed.clone_from(&down);
                 self.released = None;
-                let thread = unsafe { GetWindowThreadProcessId(HWND(target.as_raw_hwnd()), None) };
+                let thread = unsafe { GetWindowThreadProcessId(HWND(window.as_raw_hwnd()), None) };
                 let layout = unsafe { GetKeyboardLayout(thread) };
                 let mut labels: Vec<String> = down.iter().map(|key| label(*key, layout)).collect();
                 if self.repeats > 1 {
@@ -191,27 +203,54 @@ impl KeyOverlay {
     }
 }
 
-/// 仅允许目标窗口处于前台时显示按键，跳过系统密码编辑控件。
-fn target_active(target: Window) -> bool {
+/// 返回本次录制允许显示按键的前台窗口，跳过系统密码编辑控件。
+fn active_window(target: KeyTarget) -> Option<Window> {
     // 检查焦点和控件样式，不读取控件中的文本。
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     unsafe {
-        if GetGUIThreadInfo(0, &mut info).is_err() || info.hwndActive.0 != target.as_raw_hwnd() {
-            return false;
+        GetGUIThreadInfo(0, &mut info).ok()?;
+        if info.hwndActive.is_invalid() || info.hwndFocus.is_invalid() {
+            return None;
         }
         if GetWindowLongW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD != 0 {
             let mut name = [0; 64];
             let n = GetClassNameW(info.hwndFocus, &mut name);
             let class = String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase();
             if class == "edit" || class.starts_with("richedit") {
-                return false;
+                return None;
             }
         }
+
+        // 独立窗口要匹配原进程。全屏和选区按可见边界判断，排除延伸到邻屏的隐形边框。
+        let window = Window::from_raw_hwnd(info.hwndActive.0);
+        let pid = window.process_id().ok()?;
+        match target {
+            KeyTarget::Window(selected, owner) => {
+                if window != selected || pid != owner {
+                    return None;
+                }
+            }
+            KeyTarget::Area(area) => {
+                if pid == std::process::id() || !window.is_valid() {
+                    return None;
+                }
+                let mut frame = RECT::default();
+                DwmGetWindowAttribute(
+                    info.hwndActive,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    std::ptr::addr_of_mut!(frame).cast(),
+                    size_of::<RECT>() as u32,
+                ).ok()?;
+                if !IntersectRect(&mut RECT::default(), &area, &frame).as_bool() {
+                    return None;
+                }
+            }
+        }
+        Some(window)
     }
-    true
 }
 
 /// 按当前窗口的键盘布局显示按键名称，不解析输入法或粘贴的文本。

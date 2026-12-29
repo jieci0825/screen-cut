@@ -36,9 +36,6 @@ func (d *Desktop) showRecorder() {
 		d.recorder.Show()
 		return
 	}
-	if d.preferences != nil {
-		d.preferences.Close()
-	}
 
 	// 取消预选时恢复尚未导出的剪辑选段，只有确认录制才关闭剪辑器。
 	restoreEditor := d.editor != nil && d.editor.IsVisible() && !d.editor.IsMinimized()
@@ -50,18 +47,17 @@ func (d *Desktop) showRecorder() {
 	d.display = mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 	bounds := d.display.Bounds
 	panel := mygo.NewWindow(mygo.WindowOptions{
-		Title:             "录制",
-		URL:               "/?view=recorder",
-		Panel:             true,
-		Hidden:            true,
-		Transparent:       true,
-		Frameless:         true,
-		DisableShadow:     true,
-		DisableResize:     true,
-		DisableMove:       true,
-		ContentProtection: true,
-		Width:             bounds.Width,
-		Height:            bounds.Height,
+		Title:         "录制",
+		URL:           "/?view=recorder",
+		Panel:         true,
+		Hidden:        true,
+		Transparent:   true,
+		Frameless:     true,
+		DisableShadow: true,
+		DisableResize: true,
+		DisableMove:   true,
+		Width:         bounds.Width,
+		Height:        bounds.Height,
 		Position: &mygo.Point{
 			X: bounds.X,
 			Y: bounds.Y,
@@ -257,9 +253,6 @@ func (d *Desktop) sourceName(options recording.StartOptions) (string, error) {
 			}
 		}
 		return "", errors.New("窗口列表已更新，请重新选择")
-	}
-	if options.ShowKeys {
-		return "", errors.New("捕捉键盘事件目前仅支持指定窗口")
 	}
 
 	// 校验显示器引用和选区边界，减法比较避免极大坐标相加溢出。

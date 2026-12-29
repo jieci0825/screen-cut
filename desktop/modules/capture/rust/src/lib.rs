@@ -9,7 +9,7 @@ use recorder::Recording;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::core::GUID;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
@@ -22,7 +22,7 @@ type Notify = Arc<dyn Fn(Update) + Send + Sync>;
 #[derive(Clone, Copy)]
 enum Target {
     Window(Window, u32),
-    Display(Monitor, u32, u32),
+    Display(Monitor, RECT),
 }
 
 impl TryInto<GraphicsCaptureItemType> for Target {
@@ -33,7 +33,7 @@ impl TryInto<GraphicsCaptureItemType> for Target {
         // 保留窗口与显示器各自的系统捕获语义。
         match self {
             Self::Window(window, _) => window.try_into(),
-            Self::Display(monitor, _, _) => monitor.try_into(),
+            Self::Display(monitor, _) => monitor.try_into(),
         }
     }
 }
@@ -60,6 +60,17 @@ fn available(target: Window, pid: u32) -> bool {
         && !unsafe { IsIconic(HWND(target.as_raw_hwnd())).as_bool() }
 }
 
+/// 读取显示器在虚拟桌面中的完整范围，用于核对选区与前台窗口的位置。
+fn monitor_bounds(monitor: Monitor) -> Option<RECT> {
+    // 副屏可以位于主屏左侧或上方，保留带符号的原点。
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(HMONITOR(monitor.as_raw_hmonitor()), &mut info).as_bool() }
+        .then_some(info.rcMonitor)
+}
+
 impl Engine for WindowsRecorder {
     /// 以虚拟桌面的物理像素枚举显示器和可见窗口。
     fn sources(&self, _ctx: &Context) -> Result<Catalog, Error> {
@@ -67,28 +78,18 @@ impl Engine for WindowsRecorder {
         let mut targets = HashMap::new();
         let mut displays = Vec::new();
         for monitor in Monitor::enumerate().map_err(Error::other)? {
-            let handle = monitor.as_raw_hmonitor();
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !unsafe { GetMonitorInfoW(HMONITOR(handle), &mut info).as_bool() } {
-                continue;
-            }
-            let rect = info.rcMonitor;
-            let width = (rect.right - rect.left) as u32;
-            let height = (rect.bottom - rect.top) as u32;
+            let Some(rect) = monitor_bounds(monitor) else { continue };
             let id = format!("{:?}", GUID::new().map_err(Error::other)?);
-            targets.insert(id.clone(), Target::Display(monitor, width, height));
+            targets.insert(id.clone(), Target::Display(monitor, rect));
             displays.push(Display {
-                system_id: handle as i64,
+                system_id: monitor.as_raw_hmonitor() as i64,
                 source: Source {
                     id,
                     name: monitor.name().unwrap_or_else(|_| "显示器".into()),
                     x: rect.left.into(),
                     y: rect.top.into(),
-                    width: width.into(),
-                    height: height.into(),
+                    width: (rect.right - rect.left).into(),
+                    height: (rect.bottom - rect.top).into(),
                     scale: 1.0,
                 },
             });
@@ -153,13 +154,16 @@ impl Engine for WindowsRecorder {
             .ok_or_else(|| Error::other("请重新选择录制目标"))?;
         match (target, request.mode.as_str()) {
             (Target::Window(window, pid), "window") if available(window, pid) => {}
-            (Target::Display(monitor, width, height), "display" | "region") if !request.show_keys => {
-                if monitor.width().ok() != Some(width) || monitor.height().ok() != Some(height) {
+            (Target::Display(monitor, rect), "display" | "region") => {
+                // 显示器位置变化也会让按键显示范围失效。
+                if monitor_bounds(monitor) != Some(rect) {
                     return Err(Error::other("显示器已变更，请重新选择"));
                 }
+                let width = i64::from(rect.right - rect.left);
+                let height = i64::from(rect.bottom - rect.top);
                 let r = &request.region;
                 if request.mode == "region" && (r.width < 32 || r.height < 32 || r.x < 0 || r.y < 0
-                    || r.x > i64::from(width) - r.width || r.y > i64::from(height) - r.height)
+                    || r.x > width - r.width || r.y > height - r.height)
                 {
                     return Err(Error::other("选区无效，请重新框选"));
                 }

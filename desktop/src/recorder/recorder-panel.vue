@@ -71,7 +71,7 @@ const issue = ref('')
 const position = ref<PanelPosition>()
 let offset: Pick<Region, 'x' | 'y'> | undefined
 
-const { options, switches } = useCaptureOptions(catalog, mode)
+const { options, switches } = useCaptureOptions(catalog)
 const screen = computed(() => catalog.value?.displays.find((item) => item.id === displayId.value))
 const selected = computed(() => catalog.value?.windows.find((item) => item.id === windowId.value))
 const target = computed(() => (mode.value === 'window' ? selected.value : screen.value))
@@ -85,12 +85,6 @@ const size = computed(() => {
 const canStart = computed(() => {
     if (loading.value || pending.value || dragging.value || !catalog.value?.granted || !target.value) return false
     return mode.value !== 'region' || !!region.value
-})
-const hint = computed(() => {
-    if (choosingWindow.value) return '也可以直接点击桌面上的窗口'
-    if (mode.value === 'region') return region.value ? '拖动选区移动，拖动控制点调整大小' : '在屏幕上拖动框选'
-    if (mode.value === 'window') return selected.value ? '仅录制所选窗口，可被其他窗口遮挡' : '点击桌面窗口或从列表选择'
-    return '录制当前显示器的全部画面'
 })
 
 /** 读取可用来源，刷新后必须重新选择窗口或区域。 */
@@ -374,6 +368,13 @@ onUnmounted(() => {
             </template>
         </div>
         <template v-else>
+            <p
+                v-if="issue"
+                role="alert"
+                class="notice"
+            >
+                {{ issue }}
+            </p>
             <WindowList
                 v-if="choosingWindow"
                 :windows="catalog.windows"
@@ -388,7 +389,7 @@ onUnmounted(() => {
                     <button
                         v-for="item in switches"
                         :key="item.label"
-                        :title="item.unavailable || item.label"
+                        :title="item.unavailable || item.hint || item.label"
                         role="switch"
                         :aria-checked="item.checked"
                         :disabled="pending || !!item.unavailable"
@@ -453,24 +454,6 @@ onUnmounted(() => {
                     </button>
                 </div>
             </div>
-
-            <footer>
-                <div class="between">
-                    <span>{{ hint }}</span>
-                    <span>Esc 取消</span>
-                </div>
-                <p v-if="!choosingWindow && options.systemAudio">
-                    会录入其他应用的声音。{{ options.microphone ? '建议戴耳机，减少回声。' : '' }}
-                </p>
-                <p v-if="!choosingWindow && options.showKeys">按键会显示在原片中，请注意密码等敏感信息。</p>
-                <p
-                    v-if="issue"
-                    role="alert"
-                    class="notice"
-                >
-                    {{ issue }}
-                </p>
-            </footer>
         </template>
     </section>
 </template>
@@ -483,12 +466,14 @@ onUnmounted(() => {
 }
 
 .panel {
+    --panel-bottom: clamp(16px, 16vh, 168px);
+    --panel-content-height: 208px;
     position: fixed;
     left: 50%;
-    bottom: clamp(12px, min(8vh, 100vh - 340px), 84px);
+    bottom: var(--panel-bottom);
     transform: translateX(-50%);
     width: min(540px, calc(100vw - 16px));
-    max-height: calc(100vh - 32px);
+    max-height: calc(100vh - var(--panel-bottom) - 16px);
     overflow: auto;
     font-size: 13px;
     line-height: 1.45;
@@ -611,7 +596,7 @@ onUnmounted(() => {
 
 .message {
     padding: 20px;
-    min-height: 168px;
+    min-height: var(--panel-content-height);
     gap: 9px;
 }
 
@@ -621,11 +606,16 @@ onUnmounted(() => {
     color: var(--accent);
 }
 
+.notice {
+    margin: 10px 18px 0;
+    font-size: 12px;
+}
+
 .controls {
     display: grid;
     grid-template-columns: 1fr 1.1fr 94px;
     padding: 12px 0;
-    min-height: 184px;
+    min-height: var(--panel-content-height);
 }
 
 .switches,
@@ -713,18 +703,6 @@ onUnmounted(() => {
 
 .action button:enabled:hover .record-dot {
     background: radial-gradient(circle, #ff3547 56%, #fff 59%);
-}
-
-footer {
-    padding: 8px 18px;
-    font-size: 12px;
-    line-height: 18px;
-    border-top: 1px solid var(--border);
-    color: var(--muted);
-}
-
-footer p:not(.notice) {
-    font-size: 11px;
 }
 
 @media (max-width: 495px) {

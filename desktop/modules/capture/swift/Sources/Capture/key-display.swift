@@ -1,48 +1,70 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// 只观察目标进程收到的按键，键帽留在本次录制内，不发送到宿主。
+/// 只为录制范围内的前台窗口生成键帽，按键内容不发送到宿主。
 @MainActor final class KeyDisplay {
-    private let pid: pid_t
-    private let windowID: CGWindowID
+    enum Target {
+        case window(pid: pid_t, id: CGWindowID)
+        case area(CGRect)
+    }
+
+    private let target: Target
     private let writer: VideoWriter
     private var tap: CFMachPort?
     private var focusTimer: DispatchSourceTimer?
+    private var lastWindowID: CGWindowID?
     private var pressed: [(code: UInt16, label: String)] = []
     private var modifiers: [String] = []
     private var fnHeld = false
 
-    /// 使用开始录制时重新核对过的窗口和进程。
-    init(pid: pid_t, windowID: CGWindowID, writer: VideoWriter) {
+    /// 使用开始录制时重新核对过的窗口或屏幕范围。
+    init(target: Target, writer: VideoWriter) {
         // 不跨会话复用按键状态。
-        self.pid = pid
-        self.windowID = windowID
+        self.target = target
         self.writer = writer
     }
 
-    /// 在主线程被动接收目标进程的事件，不能修改或拦截正常输入。
+    /// 在主线程被动接收按键事件，不修改或拦截正常输入。
     func start() throws {
         // 仅启用键盘事件，监听器与本次录制一起从主线程移除。
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) {
             $0 | (1 << $1.rawValue)
         }
-        guard let tap = CGEvent.tapCreateForPid(
-            pid: pid,
-            place: .tailAppendEventTap,
-            options: .listenOnly,
-            eventsOfInterest: mask,
-            callback: { _, type, event, info in
-                if let info {
-                    MainActor.assumeIsolated {
-                        let display = Unmanaged<KeyDisplay>.fromOpaque(info).takeUnretainedValue()
-                        display.receive(type, event)
-                    }
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            if let info {
+                MainActor.assumeIsolated {
+                    let display = Unmanaged<KeyDisplay>.fromOpaque(info).takeUnretainedValue()
+                    display.receive(type, event)
                 }
-                return Unmanaged.passUnretained(event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ), let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
-            throw recordingError("无法显示目标窗口的按键，请检查输入监控权限，或关闭显示按键后重试。")
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 独立窗口仍限定进程。全屏和选区跟随应用切换，在解析键名前核对目标窗口。
+        let info = Unmanaged.passUnretained(self).toOpaque()
+        let port: CFMachPort?
+        switch target {
+        case .window(let pid, _):
+            port = CGEvent.tapCreateForPid(
+                pid: pid,
+                place: .tailAppendEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: info
+            )
+        case .area:
+            port = CGEvent.tapCreate(
+                tap: .cgAnnotatedSessionEventTap,
+                place: .tailAppendEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: info
+            )
+        }
+        guard let tap = port, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            throw recordingError("无法显示按键，请检查输入监控权限，或关闭「显示按键」后重试。")
         }
         self.tap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
@@ -52,7 +74,7 @@ import Carbon.HIToolbox
         timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
         timer.setEventHandler { [weak self] in
             guard let self, !self.pressed.isEmpty || !self.modifiers.isEmpty else { return }
-            if !self.isTargetActive() { self.clear() }
+            if self.activeWindow() != self.lastWindowID { self.clear() }
         }
         timer.resume()
         focusTimer = timer
@@ -65,33 +87,48 @@ import Carbon.HIToolbox
         tap = nil
         focusTimer?.cancel()
         focusTimer = nil
+        lastWindowID = nil
         pressed.removeAll()
         modifiers.removeAll()
         fnHeld = false
     }
 
-    /// 安全输入、应用失焦或同一应用切到另一个窗口时都不生成键帽。
-    private func isTargetActive() -> Bool {
-        // 系统安全输入期间和应用退到后台时都不展示按键。
-        guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                  as? [[String: Any]] else { return false }
+    /// 返回本次录制允许显示按键的前台窗口，无法确认焦点时不显示。
+    private func activeWindow(for event: CGEvent? = nil) -> CGWindowID? {
+        // 排除安全输入和采集流中已排除的本应用，切换应用时跳过发往旧进程的事件。
+        guard !IsSecureEventInputEnabled(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != getpid() else { return nil }
+        if case .window(let owner, _) = target, owner != pid { return nil }
+        if let event, case .area = target {
+            let recipient = event.getIntegerValueField(.eventTargetUnixProcessID)
+            if recipient > 0 && recipient != Int64(pid) { return nil }
+        }
 
         // 按前后顺序跳过共享提示等小浮层，遇到同一应用的第一个可录窗口就停止。
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                  as? [[String: Any]] else { return nil }
         for window in windows {
             guard window[kCGWindowOwnerPID as String] as? pid_t == pid else { continue }
             guard let layer = window[kCGWindowLayer as String] as? Int,
                   let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  let id = window[kCGWindowNumber as String] as? CGWindowID else { return nil }
             guard isRecordableWindow(layer: layer, frame: frame) else { continue }
-            return window[kCGWindowNumber as String] as? CGWindowID == windowID
+            switch target {
+            case .window(_, let selected):
+                return id == selected ? id : nil
+            case .area(let area):
+                return area.intersection(frame).isEmpty ? nil : id
+            }
         }
-        return false
+        return nil
     }
 
     /// 焦点丢失后不保留上一窗口的修饰键。
     private func clear() {
         // 重新激活时必须从下一次按下开始显示。
+        guard lastWindowID != nil else { return }
+        lastWindowID = nil
         pressed.removeAll()
         modifiers.removeAll()
         fnHeld = false
@@ -107,11 +144,15 @@ import Carbon.HIToolbox
             writer.queue.async { [writer] in writer.warn("按键显示已中断，画面继续录制。") }
             return
         }
-        guard isTargetActive(), let key = NSEvent(cgEvent: event) else {
+
+        // 同一选区内也可能切换窗口，组合键和连按次数不能跨窗口累计。
+        guard let id = activeWindow(for: event), let key = NSEvent(cgEvent: event) else {
             clear()
             return
         }
+        if lastWindowID != id { clear() }
         if type == .keyDown && key.isARepeat { return }
+        lastWindowID = id
 
         // 功能键与方向键也可能携带 function 标记，只有物理 Fn 才单独显示。
         let flags = key.modifierFlags

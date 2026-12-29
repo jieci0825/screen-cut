@@ -53,7 +53,7 @@ const matches = computed(() => {
 
 <style scoped>
 .window-list {
-    height: 184px;
+    height: var(--panel-content-height);
     display: flex;
     flex-direction: column;
     padding: 10px;

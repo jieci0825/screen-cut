@@ -1,5 +1,5 @@
 //! Media Foundation 编码与回读，所有 COM 对象都在创建它们的工作线程上释放。
-use crate::key_overlay::KeyOverlay;
+use crate::key_overlay::{KeyOverlay, KeyTarget};
 use crate::mygo::{Media, Stats};
 use crate::recorder::{Message, Picture, Progress};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -8,7 +8,6 @@ use windows::core::{Result as WinResult, GUID, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt64};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows_capture::window::Window;
 
 const FRAME_TICKS: i64 = 10_000_000 / 30;
 const REPORT_INTERVAL: Duration = Duration::from_millis(400);
@@ -179,7 +178,7 @@ impl Sink {
 }
 
 /// 以首帧为零点编码，静止时按需更新键帽，停止时补一张尾帧。
-pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: Option<Window>) -> Result<Stats, String> {
+pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: KeyTarget) -> Result<Stats, String> {
     // 没有任何画面时不创建空 MP4。
     let Ok(Message::Frame(first)) = receiver.recv() else {
         return Err("没有收到画面，请检查录制目标是否可用".into());
@@ -208,7 +207,7 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
             wait = wait.min(Duration::from_millis(8));
         }
         let message = receiver.recv_timeout(wait);
-        if let (Some(overlay), Some(target)) = (&mut keys, target) {
+        if let Some(overlay) = &mut keys {
             if progress.show_keys() && overlay.update(target, sink.width, sink.height).is_err() {
                 progress.keys_failed(stats.clone());
                 keys = None;

@@ -149,7 +149,7 @@ func showIssue(title, detail string) {
 
 // showPreferences 打开独立的偏好设置，不触发录屏权限或来源枚举。
 func (d *Desktop) showPreferences() {
-	// 设置与预选面板不能互相遮挡。
+	// 先退出覆盖桌面的预选层，确保能操作偏好设置。
 	if d.recorder != nil {
 		d.recorder.Close()
 	}
@@ -182,17 +182,14 @@ func (d *Desktop) OpenEditor() error {
 
 // showEditor 将剪辑器作为单独的常规窗口，关闭时直接销毁播放器。
 func (d *Desktop) showEditor() {
-	// 不让剪辑窗口关闭后露出设置页。
-	if d.preferences != nil {
-		d.preferences.Close()
-	}
 	showWindow(&d.editor, mygo.WindowOptions{
-		Title:     "剪辑录屏",
-		URL:       "/?view=editor",
-		Width:     880,
-		Height:    720,
-		MinWidth:  700,
-		MinHeight: 590,
+		Title:             "剪辑录屏",
+		URL:               "/?view=editor",
+		Width:             880,
+		Height:            720,
+		MinWidth:          700,
+		MinHeight:         590,
+		ContentProtection: true,
 	})
 }
 
@@ -209,7 +206,6 @@ func showWindow(slot **mygo.Window, options mygo.WindowOptions) {
 
 	// 先等待网页首帧，避免深色模式下闪白或露出空白页。
 	options.Hidden = true
-	options.ContentProtection = true
 	options.BackgroundColor = "light-dark(#f5f6f8, #191b20)"
 	window := mygo.NewWindow(options)
 	*slot = window

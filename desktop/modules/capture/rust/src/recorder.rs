@@ -1,4 +1,5 @@
 //! Windows Graphics Capture 在读取像素前按需裁剪，只将选定范围交给编码器。
+use crate::key_overlay::KeyTarget;
 use crate::media;
 use crate::mygo::{Error, Region, Request, Stats, Update};
 use crate::{Notify, Target};
@@ -77,14 +78,24 @@ impl Progress {
 }
 
 impl Recording {
-    /// 画面队列最多容纳三帧，仅独立窗口录制向按键叠加器提供窗口引用。
+    /// 固定本次录制的按键显示范围，画面队列最多容纳三帧。
     pub(super) fn start(target: Target, request: Request, notify: Notify) -> Result<Self, Error> {
-        // 显示器尺寸必须保持一致，窗口则允许在录制期间缩放。
-        let (window, display_size) = match target {
-            Target::Window(window, _) => (Some(window), None),
-            Target::Display(_, width, height) => (None, Some((width, height))),
-        };
+        // 裁剪坐标相对于显示器，判断前台窗口是否在录制范围内则使用桌面坐标。
         let region = (request.mode == "region").then_some(request.region);
+        let (key_target, display_size) = match target {
+            Target::Window(window, pid) => (KeyTarget::Window(window, pid), None),
+            Target::Display(_, mut rect) => {
+                let size = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+                if let Some(r) = &region {
+                    rect.left += r.x as i32;
+                    rect.top += r.y as i32;
+                    rect.right = rect.left + r.width as i32;
+                    rect.bottom = rect.top + r.height as i32;
+                }
+                (KeyTarget::Area(rect), Some(size))
+            }
+        };
+
         // 默认捕获设置兼容不支持自定义帧间隔的 Windows 版本。
         let (queue, receiver) = sync_channel(3);
         let progress = Progress {
@@ -116,7 +127,7 @@ impl Recording {
         // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
         let status = progress.clone();
         let writer = thread::spawn(move || {
-            let result = media::encode(&request.path, receiver, &status, window);
+            let result = media::encode(&request.path, receiver, &status, key_target);
             if let Err(message) = &result {
                 status.report(Stats::default(), message.clone());
             }
