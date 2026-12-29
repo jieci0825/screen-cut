@@ -19,6 +19,8 @@ func (e engine) Start(sessionID, path string, options recording.StartOptions) er
 		SessionID:   sessionID,
 		SourceID:    options.SourceID,
 		Path:        path,
+		HideCursor:  options.HideCursor,
+		ShowKeys:    options.ShowKeys,
 		SystemAudio: options.SystemAudio,
 		Microphone:  options.Microphone,
 	})

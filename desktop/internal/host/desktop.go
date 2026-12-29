@@ -101,7 +101,7 @@ func (d *Desktop) RequestAccess() error {
 	return nil
 }
 
-// Start 只接受最近一次授权枚举返回的窗口和平台支持的音源。
+// Start 只接受最近一次授权枚举返回的窗口和平台支持的录制选项。
 func (d *Desktop) Start(options recording.StartOptions) (recording.Snapshot, error) {
 	// 新录制不可与退出或当前成品提交竞争。
 	d.gate.Lock()
@@ -111,6 +111,10 @@ func (d *Desktop) Start(options recording.StartOptions) (recording.Snapshot, err
 	}
 	if !d.catalog.Granted {
 		return recording.Snapshot{}, errors.New("请先允许屏幕录制")
+	}
+	// 无法隐藏指针时拒绝该请求，避免在用户不知情的情况下录入鼠标。
+	if options.HideCursor && !d.catalog.CanHideCursor {
+		return recording.Snapshot{}, errors.New("当前系统不支持隐藏鼠标指针")
 	}
 	if !d.catalog.SupportsAudio && (options.SystemAudio || options.Microphone) {
 		return recording.Snapshot{}, errors.New("当前平台暂不支持录制声音")

@@ -2,14 +2,14 @@
 use crate::media;
 use crate::mygo::{Error, Request, Stats, Update};
 use crate::Notify;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
@@ -42,9 +42,28 @@ pub struct Progress {
     session_id: String,
     notify: Notify,
     dropped: Arc<AtomicI64>,
+    show_keys: Arc<AtomicBool>,
 }
 
 impl Progress {
+    /// 收到停止请求后，即使采集线程仍在排空，也不再刷新按键。
+    pub fn show_keys(&self) -> bool {
+        // 只读取本次录制启动时的选择和停止状态。
+        self.show_keys.load(Ordering::Acquire)
+    }
+
+    /// 按键绘制失败时保留视频，并停止读取按键。
+    pub fn keys_failed(&self, stats: Stats) {
+        // 只发送一次警告，不随进度通知发送输入内容。
+        self.show_keys.store(false, Ordering::Release);
+        (self.notify)(Update {
+            session_id: self.session_id.clone(),
+            stats,
+            interruption: String::new(),
+            warning: "按键显示已中断，画面继续录制。".into(),
+        });
+    }
+
     /// 只将合并的进度和中断原因送到宿主。
     pub fn report(&self, mut stats: Stats, interruption: String) {
         // 背压发生在捕获线程，统计以写入器成功接收的帧为准。
@@ -67,10 +86,19 @@ impl Recording {
             session_id: request.session_id.clone(),
             notify,
             dropped: Arc::new(AtomicI64::new(0)),
+            show_keys: Arc::new(AtomicBool::new(request.show_keys)),
+        };
+        // 旧版 Windows 只能沿用默认设置，显式要求隐藏时由采集库检查支持情况。
+        let cursor = if request.hide_cursor {
+            CursorCaptureSettings::WithoutCursor
+        } else if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
+            CursorCaptureSettings::WithCursor
+        } else {
+            CursorCaptureSettings::Default
         };
         let settings = Settings::new(
             target,
-            CursorCaptureSettings::Default,
+            cursor,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
@@ -83,7 +111,7 @@ impl Recording {
         // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
         let status = progress.clone();
         let writer = thread::spawn(move || {
-            let result = media::encode(&request.path, receiver, &status);
+            let result = media::encode(&request.path, receiver, &status, target);
             if let Err(message) = &result {
                 status.report(Stats::default(), message.clone());
             }
@@ -105,6 +133,7 @@ impl Recording {
     pub fn finish(self) -> Result<Stats, Error> {
         // 系统已关闭窗口时仍要等待文件索引写完。
         let end = Instant::now();
+        self.progress.show_keys.store(false, Ordering::Release);
         if let Err(error) = self.control.stop() {
             self.progress.report(Stats::default(), error.to_string());
         }
@@ -188,6 +217,7 @@ impl GraphicsCaptureApiHandler for Handler {
     /// 目标关闭后允许编码器保留已经收到的内容。
     fn on_closed(&mut self) -> Result<(), String> {
         // 消失的目标不得替换为其他窗口。
+        self.progress.show_keys.store(false, Ordering::Release);
         self.progress.report(Stats::default(), "录制窗口已关闭".into());
         Ok(())
     }

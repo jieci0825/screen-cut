@@ -5,8 +5,12 @@ import {
     Check,
     Circle,
     Film,
+    Keyboard,
+    KeyboardOff,
     Mic,
     MicOff,
+    MousePointer2,
+    MousePointer2Off,
     RefreshCw,
     Search,
     ShieldCheck,
@@ -19,6 +23,8 @@ import { desktopApi } from '../bridge'
 import { errorMessage, formatSize, formatTime } from '../format'
 
 import type { Catalog, RecordingSnapshot, StartOptions } from '../bridge'
+
+type RecordingSwitch = Exclude<keyof StartOptions, 'sourceId'>
 
 const props = defineProps<{
     view: RecordingSnapshot
@@ -37,9 +43,12 @@ const loading = ref(false)
 const sourceId = ref('')
 const query = ref('')
 const sourceError = ref('')
-const isSystemAudioEnabled = ref(props.view.sessionId ? props.view.options.systemAudio : true)
-const isMicrophoneEnabled = ref(props.view.sessionId ? props.view.options.microphone : true)
+const shouldHideCursor = useRecordingSwitch('hideCursor', false)
+const isKeyDisplayEnabled = useRecordingSwitch('showKeys', false)
+const isSystemAudioEnabled = useRecordingSwitch('systemAudio', true)
+const isMicrophoneEnabled = useRecordingSwitch('microphone', false)
 
+const isCursorEnabled = computed(() => !catalog.value?.canHideCursor || !shouldHideCursor.value)
 const active = computed(() => props.view.state !== 'idle')
 const status = computed(() => {
     if (props.view.state === 'starting') return '正在等待首帧'
@@ -60,12 +69,37 @@ const audioSummary = computed(() => {
     return microphone ? '麦克风' : '仅画面'
 })
 
-/** 只提交当前平台可以采集的声音来源。 */
+/** 恢复录制开关，并在用户切换时保存到本机。 */
+function useRecordingSwitch(name: RecordingSwitch, defaultValue: boolean) {
+    // 没有本地偏好时沿用上次录制的选择，首次打开才使用默认值。
+    const key = `screen-cut:recording:${name}`
+    const isEnabled = ref(props.view.sessionId ? props.view.options[name] : defaultValue)
+    try {
+        const saved = localStorage.getItem(key)
+        if (saved === 'true' || saved === 'false') isEnabled.value = saved === 'true'
+    } catch {
+        // 本地存储不可用时仍允许录制。
+    }
+
+    // 只保存用户改过的开关，避免平台能力限制覆盖偏好。
+    watch(isEnabled, (value) => {
+        try {
+            localStorage.setItem(key, String(value))
+        } catch {
+            // 写入失败不影响本次选择。
+        }
+    })
+    return isEnabled
+}
+
+/** 将本次录屏的画面选项和平台支持的音源交给宿主。 */
 function startRecording() {
-    // 两项都关时允许继续录制纯画面。
+    // 不支持隐藏鼠标或采集声音时，只调整本次提交给宿主的选项。
     const supportsAudio = catalog.value?.supportsAudio === true
     emit('start', {
         sourceId: sourceId.value,
+        hideCursor: !isCursorEnabled.value,
+        showKeys: isKeyDisplayEnabled.value,
         systemAudio: supportsAudio && isSystemAudioEnabled.value,
         microphone: supportsAudio && isMicrophoneEnabled.value,
     })
@@ -111,7 +145,10 @@ onMounted(() => refresh())
             v-else
             class="row muted"
         >
-            <template v-if="active">{{ audioSummary }} · </template>
+            <template v-if="active">
+                {{ audioSummary }} · {{ view.options.hideCursor ? '隐藏鼠标' : '录制鼠标' }} ·
+                <template v-if="view.options.showKeys">显示按键 · </template>
+            </template>
             <template v-else-if="catalog && !catalog.supportsAudio">仅画面 · </template>
             MP4 · 30 fps 上限
         </span>
@@ -207,10 +244,37 @@ onMounted(() => refresh())
             </div>
         </section>
         <div
-            v-if="catalog?.granted && catalog.supportsAudio"
-            class="row audio"
+            v-if="catalog?.granted"
+            class="row options"
         >
             <button
+                role="switch"
+                aria-label="录制鼠标"
+                :aria-checked="isCursorEnabled"
+                :disabled="loading || pending || !catalog.canHideCursor"
+                title="仅影响视频中的鼠标指针"
+                class="button"
+                @click="shouldHideCursor = !shouldHideCursor"
+            >
+                <MousePointer2 v-if="isCursorEnabled" />
+                <MousePointer2Off v-else />
+                录制鼠标 · {{ isCursorEnabled ? '开' : '关' }}
+            </button>
+            <button
+                role="switch"
+                aria-label="显示按键"
+                :aria-checked="isKeyDisplayEnabled"
+                :aria-describedby="isKeyDisplayEnabled ? 'keys-notice' : undefined"
+                :disabled="loading || pending"
+                class="button"
+                @click="isKeyDisplayEnabled = !isKeyDisplayEnabled"
+            >
+                <Keyboard v-if="isKeyDisplayEnabled" />
+                <KeyboardOff v-else />
+                显示按键 · {{ isKeyDisplayEnabled ? '开' : '关' }}
+            </button>
+            <button
+                v-if="catalog.supportsAudio"
                 role="switch"
                 aria-label="系统声音"
                 :aria-checked="isSystemAudioEnabled"
@@ -223,6 +287,7 @@ onMounted(() => refresh())
                 系统声音 · {{ isSystemAudioEnabled ? '开' : '关' }}
             </button>
             <button
+                v-if="catalog.supportsAudio"
                 role="switch"
                 aria-label="麦克风"
                 :aria-checked="isMicrophoneEnabled"
@@ -234,10 +299,22 @@ onMounted(() => refresh())
                 <MicOff v-else />
                 麦克风 · {{ isMicrophoneEnabled ? '开' : '关' }}
             </button>
-            <small v-if="isSystemAudioEnabled">
-                会录入其他应用的声音。{{ isMicrophoneEnabled ? '建议戴耳机，减少回声。' : '' }}
-            </small>
-            <small v-else>{{ isMicrophoneEnabled ? '只录制默认麦克风的声音。' : '仅录制画面。' }}</small>
+            <div class="hints">
+                <small v-if="!catalog.canHideCursor">当前系统不支持隐藏鼠标指针。</small>
+                <small v-if="catalog.supportsAudio && isSystemAudioEnabled">
+                    会录入其他应用的声音。{{ isMicrophoneEnabled ? '建议戴耳机，减少回声。' : '' }}
+                </small>
+                <small v-else-if="catalog.supportsAudio">
+                    {{ isMicrophoneEnabled ? '只录制默认麦克风的声音。' : '仅录制画面。' }}
+                </small>
+                <small
+                    v-if="isKeyDisplayEnabled"
+                    id="keys-notice"
+                    role="status"
+                >
+                    在目标窗口按下的键会显示在原片中，请注意密码等敏感信息。
+                </small>
+            </div>
         </div>
         <footer class="between">
             <div class="summary">
@@ -322,13 +399,27 @@ input {
 }
 
 .window[aria-pressed='true'],
-.audio button[aria-checked='true'] {
+.options button[aria-checked='true'] {
     background: var(--tint);
     color: var(--accent);
 }
 
-.audio button[aria-checked='true'] {
+.options button[aria-checked='true'] {
     border-color: var(--accent);
+}
+
+.options {
+    flex-wrap: wrap;
+    row-gap: 6px;
+}
+
+.hints {
+    display: grid;
+    flex-basis: 100%;
+}
+
+.hints:empty {
+    display: none;
 }
 
 .summary {

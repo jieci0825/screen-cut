@@ -1,4 +1,5 @@
 //! Windows 指定窗口录制。系统句柄和像素数据只在原生模块内流转。
+mod key_overlay;
 mod media;
 mod mygo;
 mod recorder;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use windows::core::GUID;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::window::Window as Target;
 
 type Notify = Arc<dyn Fn(Update) + Send + Sync>;
@@ -68,6 +70,7 @@ impl Engine for WindowsRecorder {
         *self.targets.lock().unwrap() = targets;
         Ok(Catalog {
             granted: true,
+            can_hide_cursor: GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false),
             supports_audio: false,
             windows,
         })

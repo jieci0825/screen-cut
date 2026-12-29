@@ -1,4 +1,5 @@
 //! Media Foundation 编码与回读，所有 COM 对象都在创建它们的工作线程上释放。
+use crate::key_overlay::KeyOverlay;
 use crate::mygo::{Media, Stats};
 use crate::recorder::{Message, Picture, Progress};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -7,6 +8,7 @@ use windows::core::{Result as WinResult, GUID, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt64};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows_capture::window::Window;
 
 const FRAME_TICKS: i64 = 10_000_000 / 30;
 const REPORT_INTERVAL: Duration = Duration::from_millis(400);
@@ -153,13 +155,18 @@ impl Sink {
     }
 
     /// 提交一张独立的 BGRA 样本，所有时间均使用 100 纳秒单位。
-    fn write(&self, pixels: &[u8], timestamp: i64) -> WinResult<()> {
+    fn write(&self, pixels: &[u8], timestamp: i64, keys: Option<&mut KeyOverlay>) -> WinResult<()> {
         // 目标缓冲区按源长度创建，只在 Lock 与 Unlock 之间访问裸指针。
         unsafe {
             let buffer = MFCreateMemoryBuffer(pixels.len() as u32)?;
             let mut dest = std::ptr::null_mut();
             buffer.Lock(&mut dest, None, None)?;
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), dest, pixels.len());
+            // 在独立的编码缓冲区绘制，静止帧和尾帧都可重新使用干净的底图。
+            if let Some(keys) = keys {
+                keys.blend(std::slice::from_raw_parts_mut(dest, pixels.len()));
+                keys.dirty = false;
+            }
             buffer.Unlock()?;
             buffer.SetCurrentLength(pixels.len() as u32)?;
             let sample = MFCreateSample()?;
@@ -171,8 +178,8 @@ impl Sink {
     }
 }
 
-/// 以首帧为零点编码，静止时只发送统计通知，停止时补一张尾帧。
-pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress) -> Result<Stats, String> {
+/// 以首帧为零点编码，静止时按需更新键帽，停止时补一张尾帧。
+pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: Window) -> Result<Stats, String> {
     // 没有任何画面时不创建空 MP4。
     let Ok(Message::Frame(first)) = receiver.recv() else {
         return Err("没有收到窗口画面，请检查窗口是否已关闭或最小化".into());
@@ -183,7 +190,9 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress) -> R
     let start = first.received;
     let mut last = sink.fit(first);
     let mut pts = 0;
-    sink.write(&last, pts).map_err(|e| e.to_string())?;
+    let mut submitted = 0;
+    sink.write(&last, pts, None).map_err(|e| e.to_string())?;
+    let mut keys = progress.show_keys().then(KeyOverlay::default);
     let mut stats = Stats {
         frames: 1,
         ..Default::default()
@@ -193,18 +202,38 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress) -> R
     // 按 WGC 的真实帧间隔写入。即使画面不动，进度也会按单调时钟推进。
     let mut report_at = Instant::now() + REPORT_INTERVAL;
     let end = loop {
-        match receiver.recv_timeout(report_at.saturating_duration_since(Instant::now())) {
+        // 关闭按键显示时维持原来的等待周期，不读取任何键位。
+        let mut wait = report_at.saturating_duration_since(Instant::now());
+        if keys.is_some() && progress.show_keys() {
+            wait = wait.min(Duration::from_millis(8));
+        }
+        let message = receiver.recv_timeout(wait);
+        if let Some(overlay) = &mut keys {
+            if progress.show_keys() && overlay.update(target, sink.width, sink.height).is_err() {
+                progress.keys_failed(stats.clone());
+                keys = None;
+            }
+        }
+        match message {
             Ok(Message::Frame(frame)) => {
                 let next = frame.timestamp - origin;
                 last = sink.fit(frame);
-                sink.write(&last, next).map_err(|e| e.to_string())?;
+                submitted = next.max(submitted + 1);
+                sink.write(&last, submitted, keys.as_mut()).map_err(|e| e.to_string())?;
                 stats.max_gap_us = stats.max_gap_us.max((next - pts) / 10);
                 stats.frames += 1;
                 pts = next;
             }
             Ok(Message::Stop(time)) => break time,
             Err(RecvTimeoutError::Disconnected) => break Instant::now(),
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // 给在途的窗口画面留一帧时间，键帽补帧不计入源窗口的更新统计。
+                let next = start.elapsed().as_micros() as i64 * 10 - FRAME_TICKS;
+                if next >= submitted + FRAME_TICKS && keys.as_ref().is_some_and(|overlay| overlay.dirty) {
+                    sink.write(&last, next, keys.as_mut()).map_err(|e| e.to_string())?;
+                    submitted = next;
+                }
+            }
         }
         if Instant::now() >= report_at {
             stats.elapsed_us = start.elapsed().as_micros() as i64;
@@ -214,9 +243,9 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress) -> R
     };
 
     // 保留最后一张静止画面的显示区间，等待封装完成再交还路径。
-    let duration = (end.saturating_duration_since(start).as_micros() as i64 * 10).max(pts + FRAME_TICKS);
-    if duration - pts > FRAME_TICKS {
-        sink.write(&last, duration - FRAME_TICKS).map_err(|e| e.to_string())?;
+    let duration = (end.saturating_duration_since(start).as_micros() as i64 * 10).max(submitted + FRAME_TICKS);
+    if duration - submitted > FRAME_TICKS {
+        sink.write(&last, duration - FRAME_TICKS, keys.as_mut()).map_err(|e| e.to_string())?;
     }
     unsafe { sink.writer.Finalize() }.map_err(|e| e.to_string())?;
     stats.elapsed_us = duration / 10;

@@ -28,6 +28,7 @@ type Engine interface {
 // Catalog 在未授权时返回空列表。
 type Catalog struct {
 	Granted       bool     `json:"granted"`
+	CanHideCursor bool     `json:"canHideCursor"`
 	SupportsAudio bool     `json:"supportsAudio"`
 	Windows       []Window `json:"windows"`
 }
@@ -44,6 +45,8 @@ type Request struct {
 	SessionID   string
 	SourceID    string
 	Path        string
+	HideCursor  bool
+	ShowKeys    bool
 	SystemAudio bool
 	Microphone  bool
 }

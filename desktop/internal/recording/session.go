@@ -17,9 +17,11 @@ type Engine interface {
 	Inspect(path string) (project.Media, error)
 }
 
-// StartOptions 在开始时固定窗口和两路声音，整个会话共用这份选择。
+// StartOptions 在开始时固定窗口、鼠标、按键和声音选项，整个会话共用这份选择。
 type StartOptions struct {
 	SourceID    string `json:"sourceId"`
+	HideCursor  bool   `json:"hideCursor"`
+	ShowKeys    bool   `json:"showKeys"`
 	SystemAudio bool   `json:"systemAudio"`
 	Microphone  bool   `json:"microphone"`
 }

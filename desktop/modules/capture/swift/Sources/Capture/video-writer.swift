@@ -9,6 +9,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let audio: AudioMixer?
+    private let keys: KeyOverlay?
     private let sessionID: String
     private let notify: @Sendable (Update) -> Void
     private let interval = CMTime(value: 1, timescale: 30)
@@ -17,12 +18,13 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastTime = CMTime.invalid
     private var lastSubmitted = CMTime.invalid
     private var lastImage: CVPixelBuffer?
-    private var audioWarning = ""
+    private var warning = ""
     private var stats = Stats(elapsedUs: 0, frames: 0, dropped: 0, maxGapUs: 0)
     private var accepting = true
     private var timer: DispatchSourceTimer?
+    private var keyTimer: DispatchSourceTimer?
 
-    /// 使用 MVP 的 HEVC 30 硬件预设和 NV12 输入。
+    /// 使用 HEVC 30 硬件预设，仅开启按键显示时准备合成缓冲区。
     init(request: Request, width: Int, height: Int, notify: @escaping @Sendable (Update) -> Void) throws {
         // 限制关键帧间隔，保持采集和写入的色彩空间一致。
         sessionID = request.sessionID
@@ -54,7 +56,15 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
-        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        // 关闭按键显示时保持系统原帧直通，不分配额外的绘制资源。
+        keys = request.showKeys ? KeyOverlay(width: width, height: height) : nil
+        let attributes: [String: Any]? = request.showKeys ? [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ] : nil
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attributes)
         audio = try AudioMixer(writer: writer, request: request)
         super.init()
         guard writer.canAdd(input) else { throw recordingError("无法创建视频轨。") }
@@ -87,23 +97,19 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         let start = firstTime ?? timestamp
         let pts = timestamp - start
         guard !lastSubmitted.isValid || pts > lastSubmitted else { return }
-        guard adaptor.append(image, withPresentationTime: pts) else {
-            report(writer.error?.localizedDescription ?? "无法写入视频帧")
-            return
-        }
+        guard append(image, at: pts) else { return }
         stats.frames += 1
         if lastTime.isValid {
             stats.maxGapUs = max(stats.maxGapUs, Int64((pts - lastTime).seconds * 1_000_000))
         }
         lastTime = pts
-        lastSubmitted = pts
         lastImage = image
         if firstTime == nil {
             firstTime = start
             do {
                 try audio?.start(at: start)
             } catch {
-                audioWarning = error.localizedDescription
+                warning = error.localizedDescription
             }
             report()
             let clock = DispatchSource.makeTimerSource(queue: queue)
@@ -111,7 +117,56 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             clock.setEventHandler { [weak self] in self?.tick() }
             clock.resume()
             timer = clock
+
+            // 无音轨、窗口静止时也需要准时展示按键和清除提示。
+            if keys != nil {
+                let refresh = DispatchSource.makeTimerSource(queue: queue)
+                refresh.schedule(deadline: .now() + interval.seconds, repeating: interval.seconds)
+                refresh.setEventHandler { [weak self] in self?.refreshKeys() }
+                refresh.resume()
+                keyTimer = refresh
+            }
         }
+    }
+
+    /// 首帧之前和停止之后都不接收按键，和画面共用录制时钟。
+    func showKeys(_ labels: [String]?) {
+        // 只把当前需要绘制的键名交给视频队列。
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        queue.async {
+            guard self.accepting, self.stopTime == nil, let start = self.firstTime, now >= start else { return }
+            self.keys?.update(labels, at: (now - start).seconds)
+        }
+    }
+
+    /// 真实画面没有及时更新时，用最后一张干净的窗口画面刷新键帽。
+    private func refreshKeys() {
+        // 为在途的采集帧留出一帧时间，避免补帧抢占实际画面的时间戳。
+        guard accepting, stopTime == nil, let keys, let firstTime, let lastImage else { return }
+        let pts = CMClockGetTime(CMClockGetHostTimeClock()) - firstTime - interval
+        guard pts >= lastSubmitted + interval, keys.needsFrame(at: pts.seconds),
+              input.isReadyForMoreMediaData else { return }
+        _ = append(lastImage, at: pts)
+    }
+
+    /// 采集帧、静止补帧和尾帧共用同一份键帽状态。
+    private func append(_ image: CVPixelBuffer, at pts: CMTime) -> Bool {
+        // 临时无法合成键帽时保留窗口画面，下一帧仍然可以重试。
+        let output: CVPixelBuffer
+        do {
+            output = try keys?.render(image, at: pts.seconds, pool: adaptor.pixelBufferPool) ?? image
+        } catch {
+            warn(error.localizedDescription)
+            output = image
+        }
+
+        // 只有写入成功后才能推进时间，lastImage 始终保留无提示的原始画面。
+        guard adaptor.append(output, withPresentationTime: pts) else {
+            report(writer.error?.localizedDescription ?? "无法写入视频帧")
+            return false
+        }
+        lastSubmitted = pts
+        return true
     }
 
     /// 将各采集时钟的样本时间换算到停止命令使用的主机时钟。
@@ -141,17 +196,13 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         if let audio, writer.status == .writing {
             let through = CMClockGetTime(CMClockGetHostTimeClock()) - firstTime - CMTime(value: 1, timescale: 5)
             if through - lastSubmitted > CMTime(value: 1, timescale: 2), let lastImage, input.isReadyForMoreMediaData {
-                guard adaptor.append(lastImage, withPresentationTime: through) else {
-                    report(writer.error?.localizedDescription ?? "无法写入静止画面。")
-                    return
-                }
-                lastSubmitted = through
+                guard append(lastImage, at: through) else { return }
             }
 
             // 编码器繁忙时下次继续，实际写入失败则交给宿主收尾。
             do {
                 _ = try audio.write(until: through)
-                if audioWarning.isEmpty { audioWarning = audio.warning() }
+                if warning.isEmpty { warning = audio.warning() }
             } catch {
                 report(error.localizedDescription)
                 return
@@ -160,11 +211,11 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         report()
     }
 
-    /// 录音设备异常时只提示一次，继续保存其他可用内容。
+    /// 可选来源异常时只提示一次，继续保存其他可用内容。
     func warn(_ reason: String) {
-        // 正常停止时音源关闭无需提示。
-        guard accepting, stopTime == nil, audioWarning.isEmpty else { return }
-        audioWarning = reason
+        // 正常停止时关闭可选来源无需提示。
+        guard accepting, stopTime == nil, warning.isEmpty else { return }
+        warning = reason
         report()
     }
 
@@ -184,7 +235,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             let elapsed = (stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) - firstTime
             stats.elapsedUs = max(0, Int64(elapsed.seconds * 1_000_000))
         }
-        notify(Update(sessionID: sessionID, stats: stats, interruption: interruption, warning: audioWarning))
+        notify(Update(sessionID: sessionID, stats: stats, interruption: interruption, warning: warning))
     }
 
     /// 先固定音画的共同终点，再等各采集设备排空。
@@ -192,6 +243,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 停止等待期间不再按墙钟推进音轨。
         queue.async {
             self.stopTime = time
+            self.keyTimer?.cancel()
             self.timer?.cancel()
         }
     }
@@ -201,6 +253,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 关闭定时器后再终止空写入器。
         queue.sync {
             accepting = false
+            keyTimer?.cancel()
             timer?.cancel()
             if writer.status == .writing { writer.cancelWriting() }
         }
@@ -211,11 +264,12 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 停止时用最后一张画面覆盖静止区间，尾帧不计入有效更新数。
         let end = try queue.sync {
             // 很短的录屏也要提示完全没有收到数据的音源。
-            if let audio, firstTime != nil, audioWarning.isEmpty {
-                audioWarning = audio.warning(finishing: true)
-                if !audioWarning.isEmpty { report() }
+            if let audio, firstTime != nil, warning.isEmpty {
+                warning = audio.warning(finishing: true)
+                if !warning.isEmpty { report() }
             }
             accepting = false
+            keyTimer?.cancel()
             timer?.cancel()
             guard let firstTime, let lastImage, writer.status == .writing else {
                 if writer.status == .writing { writer.cancelWriting() }
@@ -223,7 +277,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             let end = max(lastSubmitted + interval, stopTime - firstTime)
             if end - interval > lastSubmitted, input.isReadyForMoreMediaData {
-                guard adaptor.append(lastImage, withPresentationTime: end - interval) else {
+                guard append(lastImage, at: end - interval) else {
                     throw writer.error ?? recordingError("无法保存最后一帧。")
                 }
             }
