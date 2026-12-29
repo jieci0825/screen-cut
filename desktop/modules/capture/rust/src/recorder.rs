@@ -1,0 +1,193 @@
+//! Windows Graphics Capture 的回调仅投递带系统时间戳的 BGRA 画面。
+use crate::media;
+use crate::mygo::{Error, Request, Stats, Update};
+use crate::Notify;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
+use windows_capture::window::Window;
+
+pub struct Recording {
+    pub id: String,
+    progress: Progress,
+    control: CaptureControl<Handler, String>,
+    queue: SyncSender<Message>,
+    writer: JoinHandle<Result<Stats, String>>,
+}
+
+pub enum Message {
+    Frame(Picture),
+    Stop(Instant),
+}
+
+pub struct Picture {
+    pub timestamp: i64,
+    pub received: Instant,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct Progress {
+    session_id: String,
+    notify: Notify,
+    dropped: Arc<AtomicI64>,
+}
+
+impl Progress {
+    /// 只将合并的进度和中断原因送到宿主。
+    pub fn report(&self, mut stats: Stats, interruption: String) {
+        // 背压发生在捕获线程，统计以写入器成功接收的帧为准。
+        stats.dropped = self.dropped.load(Ordering::Relaxed);
+        (self.notify)(Update {
+            session_id: self.session_id.clone(),
+            stats,
+            interruption,
+        });
+    }
+}
+
+impl Recording {
+    /// 捕获目标始终是由窗口表选出的 HWND，队列最多容纳三张画面。
+    pub fn start(target: Window, request: Request, notify: Notify) -> Result<Self, Error> {
+        // 默认捕获设置兼容不支持自定义帧间隔的 Windows 版本。
+        let (queue, receiver) = sync_channel(3);
+        let progress = Progress {
+            session_id: request.session_id.clone(),
+            notify,
+            dropped: Arc::new(AtomicI64::new(0)),
+        };
+        let settings = Settings::new(
+            target,
+            CursorCaptureSettings::Default,
+            DrawBorderSettings::Default,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            (queue.clone(), progress.clone()),
+        );
+        let control = Handler::start_free_threaded(settings).map_err(Error::other)?;
+
+        // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
+        let status = progress.clone();
+        let writer = thread::spawn(move || {
+            let result = media::encode(&request.path, receiver, &status);
+            if let Err(message) = &result {
+                status.report(Stats::default(), message.clone());
+            }
+            result.map(|mut stats| {
+                stats.dropped = status.dropped.load(Ordering::Relaxed);
+                stats
+            })
+        });
+        Ok(Self {
+            id: request.session_id,
+            progress,
+            control,
+            queue,
+            writer,
+        })
+    }
+
+    /// 停止采集后将结束时刻排在已接收帧之后，并等待写入器。
+    pub fn finish(self) -> Result<Stats, Error> {
+        // 系统已关闭窗口时仍要等待文件索引写完。
+        let end = Instant::now();
+        if let Err(error) = self.control.stop() {
+            self.progress.report(Stats::default(), error.to_string());
+        }
+        let _ = self.queue.send(Message::Stop(end));
+        self.writer
+            .join()
+            .map_err(|_| Error::other("编码线程异常退出"))?
+            .map_err(Error::other)
+    }
+}
+
+struct Handler {
+    queue: SyncSender<Message>,
+    progress: Progress,
+    next_frame: Option<i64>,
+}
+
+impl Handler {
+    /// 过滤超出 30 帧上限的画面，并在系统释放纹理前取得独立像素副本。
+    fn enqueue(&mut self, frame: &mut Frame) -> Result<(), String> {
+        // SystemRelativeTime 的单位为 100 纳秒，留出一毫秒的帧时钟抖动余量。
+        let timestamp = frame.timestamp().map_err(|e| e.to_string())?.Duration;
+        let next = self.next_frame.unwrap_or(timestamp);
+        if timestamp + 10_000 < next {
+            return Ok(());
+        }
+        self.next_frame = Some(next.max(timestamp) + 10_000_000 / 30);
+        let received = Instant::now();
+        let (width, height) = (frame.width(), frame.height());
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
+        let pixels = if buffer.has_padding() {
+            let mut pixels = Vec::new();
+            buffer.as_nopadding_buffer(&mut pixels);
+            pixels
+        } else {
+            buffer.as_raw_buffer().to_vec()
+        };
+        let picture = Picture {
+            timestamp,
+            received,
+            width,
+            height,
+            pixels,
+        };
+
+        // 编码器忙时保留时间戳间隔，禁止阻塞系统帧回调。
+        if let Err(TrySendError::Full(_)) = self.queue.try_send(Message::Frame(picture)) {
+            self.progress.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+impl GraphicsCaptureApiHandler for Handler {
+    type Flags = (SyncSender<Message>, Progress);
+    type Error = String;
+
+    /// 绑定本次会话独立的投递端。
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        // 由系统捕获线程创建回调对象。
+        Ok(Self {
+            queue: ctx.flags.0,
+            progress: ctx.flags.1,
+            next_frame: None,
+        })
+    }
+
+    /// 捕获失败只通知宿主，收尾由 Go 串行触发。
+    fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), String> {
+        // 无法再读取系统纹理时立即停止输入。
+        if let Err(reason) = self.enqueue(frame) {
+            self.progress.report(Stats::default(), reason);
+            control.stop();
+        }
+        Ok(())
+    }
+
+    /// 目标关闭后允许编码器保留已经收到的内容。
+    fn on_closed(&mut self) -> Result<(), String> {
+        // 消失的目标不得替换为其他窗口。
+        self.progress.report(Stats::default(), "录制窗口已关闭".into());
+        Ok(())
+    }
+}
