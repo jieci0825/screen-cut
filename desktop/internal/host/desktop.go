@@ -2,11 +2,8 @@
 package host
 
 import (
-	"context"
-	"errors"
 	"io"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -32,7 +29,17 @@ type Desktop struct {
 	videos       string
 	gate         sync.Mutex
 	closing      bool
-	catalog      capture.Catalog
+	settingsPath string
+	autoEdit     atomic.Bool
+
+	// 窗口、菜单和当前预选只在主线程访问。
+	tray        *mygo.Tray
+	recorder    *mygo.Window
+	preferences *mygo.Window
+	editor      *mygo.Window
+	display     mygo.Display
+	catalog     capture.Catalog
+	lastView    recording.Snapshot
 }
 
 // Initialize 在创建窗口前注册只读媒体协议并连接原生通知。
@@ -53,6 +60,8 @@ func Initialize(d *Desktop) error {
 
 	// 生成接口与业务包的依赖关系限定在适配器。
 	d.videos = filepath.Join(videos, "Screen Cut")
+	d.settingsPath = filepath.Join(data, "preferences.json")
+	d.loadPreferences()
 	d.native, d.loadErr = capture.NewEngine()
 	adapter := engine{native: d.native}
 	d.sessions = recording.New(adapter, project.Store{
@@ -60,6 +69,8 @@ func Initialize(d *Desktop) error {
 		Projects: filepath.Join(data, "projects"),
 	}, func(view recording.Snapshot) {
 		_ = recordingChanged.Broadcast(view)
+		// 会话循环不可等待主线程。原生菜单的回调也可能正在读取会话。
+		go mygo.RunOnMain(func() { d.updateTray(view) })
 	})
 	d.exports = &export.Manager{
 		Binary:  filepath.Join(resources, "bin", "ffmpeg"),
@@ -73,64 +84,13 @@ func Initialize(d *Desktop) error {
 			d.sessions.Update(update.SessionID, recording.Stats(update.Stats), update.Interruption, update.Warning)
 		})
 	}
-	return protocol.HandleFunc("recording", d.serveOriginal)
-}
-
-// Sources 获取当前可录制窗口，未授权时只返回权限状态。
-func (d *Desktop) Sources(ctx context.Context) (capture.Catalog, error) {
-	// 加载失败仍保留窗口以便用户看到具体错误。
-	if d.loadErr != nil {
-		return capture.Catalog{}, d.loadErr
+	if err := protocol.HandleFunc("recording", d.serveOriginal); err != nil {
+		return err
 	}
-	catalog, err := d.native.Sources(ctx)
-	d.gate.Lock()
-	d.catalog = catalog
-	d.gate.Unlock()
-	return catalog, err
-}
-
-// RequestAccess 在用户主动点击后申请权限，已拒绝时打开系统设置。
-func (d *Desktop) RequestAccess() error {
-	// Windows 创建捕获目标时直接由系统验证。
-	if d.loadErr != nil {
-		return d.loadErr
-	}
-	if runtime.GOOS == "darwin" && !d.native.RequestAccess() {
-		return mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-	}
-	return nil
-}
-
-// Start 只接受最近一次授权枚举返回的窗口和平台支持的录制选项。
-func (d *Desktop) Start(options recording.StartOptions) (recording.Snapshot, error) {
-	// 新录制不可与退出或当前成品提交竞争。
-	d.gate.Lock()
-	defer d.gate.Unlock()
-	if d.closing || d.exports.Snapshot().State == "running" {
-		return recording.Snapshot{}, errors.New("请等待当前任务结束")
-	}
-	if !d.catalog.Granted {
-		return recording.Snapshot{}, errors.New("请先允许屏幕录制")
-	}
-	// 无法隐藏指针时拒绝该请求，避免在用户不知情的情况下录入鼠标。
-	if options.HideCursor && !d.catalog.CanHideCursor {
-		return recording.Snapshot{}, errors.New("当前系统不支持隐藏鼠标指针")
-	}
-	if !d.catalog.SupportsAudio && (options.SystemAudio || options.Microphone) {
-		return recording.Snapshot{}, errors.New("当前平台暂不支持录制声音")
-	}
-	for _, window := range d.catalog.Windows {
-		if window.ID == options.SourceID {
-			return d.sessions.Start(options, window.Name)
-		}
-	}
-	return recording.Snapshot{}, errors.New("窗口列表已更新，请重新选择")
-}
-
-// Stop 等待当前会话的公共收尾结果。
-func (d *Desktop) Stop(sessionID string) error {
-	// 控制命令始终指定会话，以免重载前的请求结束下一次录制。
-	return d.sessions.Stop(sessionID)
+	// 预选和录制共用显示器身份，缩放变更后不可继续沿用旧范围。
+	mygo.Screen.OnDisplaysChanged(d.displaysChanged)
+	d.protectQuit()
+	return d.installTray()
 }
 
 // Recording 返回当前会话与最近一份可用原片。
@@ -139,25 +99,25 @@ func (d *Desktop) Recording() recording.Snapshot {
 	return d.sessions.Snapshot()
 }
 
-// ProtectClose 在主线程之外等待收尾，用户仍能在界面取消耗时的导出。
-func ProtectClose(d *Desktop, window *mygo.Window) {
-	// 只允许收尾成功后的退出请求直接关闭窗口。
+// protectQuit 将退出保护放在应用上，即使没有可见窗口也能等到原片保存。
+func (d *Desktop) protectQuit() {
+	// 普通关窗不终止应用。显式退出先取消一次，收尾完成后再放行。
 	var ready atomic.Bool
-	window.OnClose(func(event *mygo.CloseEvent) {
-		if ready.Load() {
+	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
+		if ready.Load() || event.SessionEnding {
 			return
 		}
 		event.PreventDefault()
-		go func() {
-			d.gate.Lock()
-			if d.closing {
-				d.gate.Unlock()
-				return
-			}
-			d.closing = true
+		d.gate.Lock()
+		if d.closing {
 			d.gate.Unlock()
+			return
+		}
+		d.closing = true
+		d.gate.Unlock()
 
-			// 失败时保持窗口可见，让用户查看恢复位置并自行决定何时退出。
+		// 共享菜单停止命令的收尾结果。保存失败时仍可查看错误并重试退出。
+		go func() {
 			view := d.sessions.Snapshot()
 			if view.State != recording.Idle {
 				if err := d.sessions.Stop(view.SessionID); err != nil {
@@ -167,6 +127,7 @@ func ProtectClose(d *Desktop, window *mygo.Window) {
 			}
 			if !d.exports.Wait() {
 				d.allowRetry()
+				showIssue("导出失败", d.exports.Snapshot().Message)
 				return
 			}
 			if d.subscription != nil {

@@ -6,18 +6,18 @@ import (
 	"io"
 )
 
-// Engine 将指定窗口写到宿主分配的临时文件。
+// Engine 将指定窗口、显示器或显示器内的选区写到宿主分配的临时文件。
 //
 //mygo:native
 //mygo:mainthread
 type Engine interface {
-	// Sources 返回本次枚举有效的窗口引用。
+	// Sources 返回本次枚举有效的显示器和窗口引用。
 	Sources(ctx context.Context) (Catalog, error)
 	// RequestAccess 只在用户主动授权时调用。
 	RequestAccess() bool
 	// Subscribe 订阅首帧、进度和中断通知，回调不负责停止写入。
 	Subscribe(notify func(update Update)) io.Closer
-	// Start 在原生端重新校验窗口并启动采集。
+	// Start 在原生端重新校验目标和选区并启动采集。
 	Start(ctx context.Context, request Request) error
 	// Stop 排空队列、封装文件并返回最终统计。
 	Stop(ctx context.Context, sessionID string) (Stats, error)
@@ -27,23 +27,43 @@ type Engine interface {
 
 // Catalog 在未授权时返回空列表。
 type Catalog struct {
-	Granted       bool     `json:"granted"`
-	CanHideCursor bool     `json:"canHideCursor"`
-	SupportsAudio bool     `json:"supportsAudio"`
-	Windows       []Window `json:"windows"`
+	Granted       bool
+	CanHideCursor bool
+	SupportsAudio bool
+	Displays      []Display
+	Windows       []Source
 }
 
-// Window 的 ID 不包含系统句柄。
-type Window struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
+// Display 的系统标识只供宿主定位悬浮面板，页面只收到 Source。
+type Display struct {
+	SystemID int64
+	Source   Source
+}
+
+// Source 使用桌面左上角坐标，Scale 是每个坐标单位对应的像素数。
+type Source struct {
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	X      int     `json:"x"`
+	Y      int     `json:"y"`
+	Width  int     `json:"width"`
+	Height int     `json:"height"`
+	Scale  float64 `json:"scale"`
+}
+
+// Region 从选定显示器的左上角起算。
+type Region struct {
+	X      int
+	Y      int
+	Width  int
+	Height int
 }
 
 type Request struct {
 	SessionID   string
+	Mode        string
 	SourceID    string
+	Region      Region
 	Path        string
 	HideCursor  bool
 	ShowKeys    bool

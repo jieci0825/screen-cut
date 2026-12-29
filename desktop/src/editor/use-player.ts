@@ -99,7 +99,14 @@ export function usePlayer(original: Original) {
         issue.value = '无法预览此视频，请定位原片检查文件或系统解码支持。'
     }
 
+    /** 剪辑器被预选面板隐藏时暂停预览，保留当前播放位置。 */
+    function pauseWhenHidden() {
+        // 窗口重新显示时由用户决定是否继续播放。
+        if (document.hidden) pause()
+    }
+
     onMounted(async () => {
+        document.addEventListener('visibilitychange', pauseWhenHidden)
         // 宿主返回当前工程专用的本地媒体地址。
         try {
             url.value = await desktopApi.previewURL(original.projectId)
@@ -107,7 +114,10 @@ export function usePlayer(original: Original) {
             issue.value = errorMessage(error)
         }
     })
-    onUnmounted(pause)
+    onUnmounted(() => {
+        document.removeEventListener('visibilitychange', pauseWhenHidden)
+        pause()
+    })
 
     return {
         url,

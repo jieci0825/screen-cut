@@ -13,5 +13,8 @@ export default defineConfig({
     macos: {
         minimumSystemVersion: '14.4',
         signingIdentity: '-',
+        infoPlist: {
+            LSUIElement: true,
+        },
     },
 })

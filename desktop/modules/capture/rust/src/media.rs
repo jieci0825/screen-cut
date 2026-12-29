@@ -179,10 +179,10 @@ impl Sink {
 }
 
 /// 以首帧为零点编码，静止时按需更新键帽，停止时补一张尾帧。
-pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: Window) -> Result<Stats, String> {
+pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: Option<Window>) -> Result<Stats, String> {
     // 没有任何画面时不创建空 MP4。
     let Ok(Message::Frame(first)) = receiver.recv() else {
-        return Err("没有收到窗口画面，请检查窗口是否已关闭或最小化".into());
+        return Err("没有收到画面，请检查录制目标是否可用".into());
     };
     let _runtime = Runtime::enter().map_err(|e| e.to_string())?;
     let sink = Sink::open(path, &first).map_err(|e| e.to_string())?;
@@ -208,7 +208,7 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
             wait = wait.min(Duration::from_millis(8));
         }
         let message = receiver.recv_timeout(wait);
-        if let Some(overlay) = &mut keys {
+        if let (Some(overlay), Some(target)) = (&mut keys, target) {
             if progress.show_keys() && overlay.update(target, sink.width, sink.height).is_err() {
                 progress.keys_failed(stats.clone());
                 keys = None;

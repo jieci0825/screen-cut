@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowLeft, Download, FolderOpen, Pause, Play, Scissors, SquarePlay, Volume2, VolumeOff } from 'lucide-vue-next'
+import { Check, Download, FolderOpen, Pause, Play, Scissors, SquarePlay, Volume2, VolumeOff } from 'lucide-vue-next'
 
 import { desktopApi } from '../bridge'
 import { errorMessage, formatSize, formatTime } from '../format'
@@ -77,8 +77,8 @@ function exportClip() {
             class="button"
             @click="emit('back')"
         >
-            <ArrowLeft />
-            新录制
+            <Check />
+            完成
         </button>
         <div
             :title="original.path"

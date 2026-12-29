@@ -1,54 +1,44 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { currentWindow } from 'mygo-runtime'
 
 import EditorPanel from './editor/editor-panel.vue'
+import PreferencesPanel from './preferences-panel.vue'
 import RecorderPanel from './recorder/recorder-panel.vue'
 import { useRecording } from './recorder/use-recording'
 
-const { view, issue, pending, connect, control } = useRecording()
-const showOriginal = ref(false)
-const dismissedId = ref('')
-const editing = computed(() => {
-    // 只自动打开这次成功保存的原片，失败或取消时仍允许手动回到上次录屏。
-    const current = view.value
-    if (current?.state !== 'idle' || !current.original) return false
-    return (
-        showOriginal.value ||
-        (current.original.sessionId === current.sessionId && current.original.projectId !== dismissedId.value)
-    )
-})
+const { view, issue, connect } = useRecording()
+const page = new URLSearchParams(location.search).get('view')
+const appName = import.meta.env.DEV ? 'Screen Cut Dev' : 'Screen Cut'
 
-/** 返回窗口列表时保留原片入口。 */
-function newRecording() {
-    // 同一份原片仅首次提交时自动切换到编辑器。
-    dismissedId.value = view.value?.original?.projectId ?? ''
-    showOriginal.value = false
+// 宿主只为用户打开的功能创建窗口，网页重载不会发起录制或自动剪辑。
+if (page === 'preferences') {
+    document.title = '偏好设置'
+} else if (page === 'editor') {
+    document.title = '剪辑录屏'
+} else {
+    document.title = appName
+    document.documentElement.classList.add('recording-overlay')
 }
 </script>
 
 <template>
-    <main>
+    <main v-if="page === 'editor' || page === 'preferences'">
+        <PreferencesPanel
+            v-if="page === 'preferences' && view"
+            :view="view"
+        />
         <EditorPanel
-            v-if="editing && view?.original"
+            v-else-if="page === 'editor' && view?.original"
             :key="view.original.projectId"
             :original="view.original"
             :view="view"
-            @back="newRecording"
-        />
-        <RecorderPanel
-            v-else-if="view"
-            :view="view"
-            :pending="pending"
-            :issue="issue"
-            @start="control"
-            @stop="control('stop')"
-            @edit="showOriginal = true"
+            @back="currentWindow.close()"
         />
         <section
             v-else
             class="empty"
         >
-            <p>{{ issue || '正在连接录制服务…' }}</p>
+            <p>{{ issue || (view ? '当前没有可剪辑的录屏' : '正在连接录制服务…') }}</p>
             <button
                 v-if="issue"
                 class="button"
@@ -58,4 +48,5 @@ function newRecording() {
             </button>
         </section>
     </main>
+    <RecorderPanel v-else />
 </template>

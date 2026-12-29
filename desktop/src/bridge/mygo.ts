@@ -4,11 +4,14 @@ import { bind, event } from "mygo-runtime";
 
 // ---- Types ----
 
+/** Catalog 的所有来源都用临时 ID，显示器的系统句柄不进入页面。 */
 export interface Catalog {
   granted: boolean;
   canHideCursor: boolean;
   supportsAudio: boolean;
-  windows: Window[];
+  displayId: string;
+  displays: Source[];
+  windows: Source[];
 }
 
 export interface JobSnapshot {
@@ -39,9 +42,21 @@ export interface OutputPlan {
   durationUs: number;
 }
 
+export interface PreferenceView {
+  autoOpenEditor: boolean;
+  directory: string;
+}
+
 export interface Range {
   startUs: number;
   endUs: number;
+}
+
+export interface Region {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface Snapshot {
@@ -62,19 +77,24 @@ export interface Snapshot {
   original: Original | null;
 }
 
+export interface Source {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
 export interface StartOptions {
+  mode: string;
   sourceId: string;
+  region: Region;
   hideCursor: boolean;
   showKeys: boolean;
   systemAudio: boolean;
   microphone: boolean;
-}
-
-export interface Window {
-  id: string;
-  name: string;
-  width: number;
-  height: number;
 }
 
 // ---- Services ----
@@ -87,22 +107,30 @@ export const Desktop = {
   exportClip: bind<[string, Range], JobSnapshot | null>("Desktop.ExportClip", (projectID: string, selection: Range) => [projectID, selection]),
   /** ExportStatus 获取最近一次导出进度或结果。 */
   exportStatus: bind<[], JobSnapshot>("Desktop.ExportStatus", () => []),
+  /** OpenDirectory 从偏好设置打开原片目录，首次使用时创建。 */
+  openDirectory: bind<[], void>("Desktop.OpenDirectory", () => []),
+  /** OpenEditor 允许用户从偏好设置手动剪辑最近一段已保存的录屏。 */
+  openEditor: bind<[], void>("Desktop.OpenEditor", () => []),
   /** PlanClip 使用当前原片长度校验播放器选区。 */
   planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
+  /** Preferences 返回剪辑偏好和系统视频目录下的实际保存位置。 */
+  preferences: bind<[], PreferenceView>("Desktop.Preferences", () => []),
   /** PreviewURL 返回当前系统 WebView 识别的只读媒体地址。 */
   previewURL: bind<[string], string>("Desktop.PreviewURL", (projectID: string) => [projectID]),
   /** Recording 返回当前会话与最近一份可用原片。 */
   recording: bind<[], Snapshot>("Desktop.Recording", () => []),
-  /** RequestAccess 在用户主动点击后申请权限，已拒绝时打开系统设置。 */
+  /** RequestAccess 只在用户主动点击后申请权限，拒绝时让出桌面给系统设置。 */
   requestAccess: bind<[], void>("Desktop.RequestAccess", () => []),
   /** Reveal 在系统文件管理器中定位原片或已完成的导出。 */
   reveal: bind<[string], void>("Desktop.Reveal", (id: string) => [id]),
-  /** Sources 获取当前可录制窗口，未授权时只返回权限状态。 */
+  /** SelectDisplay 将预选面板移动到刚刚枚举的目标屏幕。 */
+  selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
+  /** SetAutoOpenEditor 在写入成功后才更改本次进程的自动剪辑行为。 */
+  setAutoOpenEditor: bind<[boolean], void>("Desktop.SetAutoOpenEditor", (enabled: boolean) => [enabled]),
+  /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */
   sources: bind<[], Catalog>("Desktop.Sources", () => []),
-  /** Start 只接受最近一次授权枚举返回的窗口和平台支持的录制选项。 */
-  start: bind<[StartOptions], Snapshot>("Desktop.Start", (options: StartOptions) => [options]),
-  /** Stop 等待当前会话的公共收尾结果。 */
-  stop: bind<[string], void>("Desktop.Stop", (sessionID: string) => [sessionID]),
+  /** Start 校验本次预选，在原生采集前移除面板。之后由宿主持有录制会话。 */
+  start: bind<[StartOptions], void>("Desktop.Start", (options: StartOptions) => [options]),
 } as const;
 
 // ---- Events ----

@@ -8,26 +8,17 @@ import (
 	"screen-cut/internal/host"
 )
 
-// main 注册桌面命令，系统就绪后再装配原生采集和预览服务。
+// main 只启动菜单栏服务，录制面板、偏好设置和剪辑窗口按需创建。
 func main() {
-	// MyGo 生成 TypeScript 客户端时无需打开窗口或请求权限。
+	// 无窗口时仍保留菜单栏入口，只有应用退出命令会结束宿主。
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	mygo.App.OnWindowAllClosed(func() {})
 	desktop := &host.Desktop{}
 	mygo.Bind(desktop)
 	mygo.App.WhenReady(func() {
 		if err := host.Initialize(desktop); err != nil {
 			log.Fatal(err)
 		}
-
-		// 沿用 MyGo 的应用名作为初始窗口标题，开发版自动带 Dev 后缀。
-		window := mygo.NewWindow(mygo.WindowOptions{
-			Width:           880,
-			Height:          720,
-			MinWidth:        700,
-			MinHeight:       590,
-			BackgroundColor: "#f5f6f8",
-			URL:             "/",
-		})
-		host.ProtectClose(desktop, window)
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

@@ -21,6 +21,19 @@
     cursor: default;
 }
 
+/* 仅预选窗口允许透出真实桌面，偏好设置与剪辑器继续跟随系统外观。 */
+:root.recording-overlay {
+    background: transparent;
+    overflow: hidden;
+    color-scheme: dark;
+    --accent: #80c8ff;
+    --fill: rgb(255 255 255 / 10%);
+    --text: #f5f7fa;
+    --muted: #bcc3cd;
+    --border: rgb(255 255 255 / 14%);
+    color: var(--text);
+}
+
 * {
     box-sizing: border-box;
 }

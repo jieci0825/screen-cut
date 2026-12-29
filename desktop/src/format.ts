@@ -1,4 +1,4 @@
-/** 将媒体微秒转换为播放器和录制面板共用的时间文本。 */
+/** 将媒体微秒转换为播放器和偏好设置共用的时间文本。 */
 export function formatTime(us: number, precise = false) {
     // 分钟可超过 59，毫秒只用于需要对齐切点的编辑器。
     const ms = Math.floor(us / 1000)
@@ -18,4 +18,10 @@ export function formatSize(bytes: number) {
 export function errorMessage(error: unknown) {
     // MyGo 调用异常带有可直接显示的 message。
     return error instanceof Error ? error.message : String(error)
+}
+
+/** 把来源尺寸换算为像素，预选面板和选区标注沿用相同口径。 */
+export function formatDimensions(bounds: { width: number; height: number }, scale: number) {
+    // 在原始范围上乘缩放倍率，实际输出仍受编码器上限约束。
+    return Math.round(bounds.width * scale) + ' × ' + Math.round(bounds.height * scale)
 }

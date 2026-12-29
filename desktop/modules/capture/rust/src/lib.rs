@@ -1,24 +1,46 @@
-//! Windows 指定窗口录制。系统句柄和像素数据只在原生模块内流转。
+//! Windows 窗口、显示器与选区录制。采集目标和像素留在原生端。
 mod key_overlay;
 mod media;
 mod mygo;
 mod recorder;
 
-use mygo::{closer, Catalog, Closer, Context, Engine, Error, Media, Request, Stats, Update, Window};
+use mygo::{closer, Catalog, Closer, Context, Display, Engine, Error, Media, Request, Source, Stats, Update};
 use recorder::Recording;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::core::GUID;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
-use windows_capture::window::Window as Target;
+use windows_capture::monitor::Monitor;
+use windows_capture::settings::GraphicsCaptureItemType;
+use windows_capture::window::Window;
 
 type Notify = Arc<dyn Fn(Update) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+enum Target {
+    Window(Window, u32),
+    Display(Monitor, u32, u32),
+}
+
+impl TryInto<GraphicsCaptureItemType> for Target {
+    type Error = windows::core::Error;
+
+    /// 在 WGC 初始化 WinRT 后创建对应类型的采集对象。
+    fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
+        // 保留窗口与显示器各自的系统捕获语义。
+        match self {
+            Self::Window(window, _) => window.try_into(),
+            Self::Display(monitor, _, _) => monitor.try_into(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct WindowsRecorder {
-    targets: Mutex<HashMap<String, (Target, u32)>>,
+    targets: Mutex<HashMap<String, Target>>,
     notify: Arc<Mutex<Option<Notify>>>,
     active: Mutex<Option<Recording>>,
 }
@@ -30,7 +52,7 @@ pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
 }
 
 /// 排除自身、已关闭、最小化或由其他进程重用的窗口。
-fn available(target: Target, pid: u32) -> bool {
+fn available(target: Window, pid: u32) -> bool {
     // HWND 只借给系统查询，不拥有该窗口。
     target.is_valid()
         && pid != std::process::id()
@@ -39,30 +61,59 @@ fn available(target: Target, pid: u32) -> bool {
 }
 
 impl Engine for WindowsRecorder {
-    /// 枚举可见的顶层窗口并分配本次列表专用的随机引用。
+    /// 以虚拟桌面的物理像素枚举显示器和可见窗口。
     fn sources(&self, _ctx: &Context) -> Result<Catalog, Error> {
-        // 逐个跳过在枚举过程中消失或无法访问的窗口。
+        // 记录原始尺寸，启动后逐帧检查分辨率变化，避免裁剪到别处。
         let mut targets = HashMap::new();
+        let mut displays = Vec::new();
+        for monitor in Monitor::enumerate().map_err(Error::other)? {
+            let handle = monitor.as_raw_hmonitor();
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(HMONITOR(handle), &mut info).as_bool() } {
+                continue;
+            }
+            let rect = info.rcMonitor;
+            let width = (rect.right - rect.left) as u32;
+            let height = (rect.bottom - rect.top) as u32;
+            let id = format!("{:?}", GUID::new().map_err(Error::other)?);
+            targets.insert(id.clone(), Target::Display(monitor, width, height));
+            displays.push(Display {
+                system_id: handle as i64,
+                source: Source {
+                    id,
+                    name: monitor.name().unwrap_or_else(|_| "显示器".into()),
+                    x: rect.left.into(),
+                    y: rect.top.into(),
+                    width: width.into(),
+                    height: height.into(),
+                    scale: 1.0,
+                },
+            });
+        }
+
+        // 系统按前后顺序枚举，跳过期间消失、最小化或无权录制的窗口。
         let mut windows = Vec::new();
-        for target in Target::enumerate().map_err(Error::other)? {
-            let (Ok(pid), Ok(name), Ok(width), Ok(height)) = (
-                target.process_id(),
-                target.title(),
-                target.width(),
-                target.height(),
-            ) else {
+        for target in Window::enumerate().map_err(Error::other)? {
+            let (Ok(pid), Ok(name), Ok(rect)) = (target.process_id(), target.title(), target.rect()) else {
                 continue;
             };
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
             if !available(target, pid) || name.trim().is_empty() || width < 32 || height < 32 {
                 continue;
             }
             let id = format!("{:?}", GUID::new().map_err(Error::other)?);
-            targets.insert(id.clone(), (target, pid));
-            windows.push(Window {
+            targets.insert(id.clone(), Target::Window(target, pid));
+            windows.push(Source {
                 id,
                 name,
+                x: rect.left.into(),
+                y: rect.top.into(),
                 width: width.into(),
                 height: height.into(),
+                scale: 1.0,
             });
         }
 
@@ -72,6 +123,7 @@ impl Engine for WindowsRecorder {
             granted: true,
             can_hide_cursor: GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false),
             supports_audio: false,
+            displays,
             windows,
         })
     }
@@ -90,17 +142,29 @@ impl Engine for WindowsRecorder {
         closer(move || *slot.lock().unwrap() = None)
     }
 
-    /// 验证临时窗口引用，只允许启动一条采集流。
+    /// 核对来源类型、所有者和选区范围，只允许启动一条采集流。
     fn start(&self, _ctx: &Context, request: Request) -> Result<(), Error> {
-        // 再次检查所属进程，找不到来源时禁止回退到桌面。
-        let (target, pid) = self.targets
+        // 不以默认显示器替代已经失效的目标。
+        let target = self.targets
             .lock()
             .unwrap()
             .get(&request.source_id)
             .copied()
-            .ok_or_else(|| Error::other("请重新选择窗口"))?;
-        if !available(target, pid) {
-            return Err(Error::other("目标窗口已关闭或最小化"));
+            .ok_or_else(|| Error::other("请重新选择录制目标"))?;
+        match (target, request.mode.as_str()) {
+            (Target::Window(window, pid), "window") if available(window, pid) => {}
+            (Target::Display(monitor, width, height), "display" | "region") if !request.show_keys => {
+                if monitor.width().ok() != Some(width) || monitor.height().ok() != Some(height) {
+                    return Err(Error::other("显示器已变更，请重新选择"));
+                }
+                let r = &request.region;
+                if request.mode == "region" && (r.width < 32 || r.height < 32 || r.x < 0 || r.y < 0
+                    || r.x > i64::from(width) - r.width || r.y > i64::from(height) - r.height)
+                {
+                    return Err(Error::other("选区无效，请重新框选"));
+                }
+            }
+            _ => return Err(Error::other("录制目标不可用，请重新选择")),
         }
         let notify = self.notify.lock().unwrap().clone().ok_or(Error::Closed)?;
 

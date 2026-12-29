@@ -23,20 +23,50 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
 /// 只持有本次枚举的系统窗口和当前采集资源。
 @MainActor final class MacRecorder: Engine {
     private var targets: [String: SCWindow] = [:]
+    private var displays: [String: Display] = [:]
     private var notify: (@Sendable (Update) -> Void)?
     private var active: (id: String, stream: SCStream, audio: AudioCapture, keys: KeyDisplay?, writer: VideoWriter)?
 
-    /// 枚举可录制的独立窗口，刷新时使旧引用失效。
+    /// 为一次预选分配临时引用，窗口按桌面前后顺序排列，方便鼠标点选。
     func sources() async throws -> Catalog {
-        // 权限不足时不触发系统弹窗。
-        targets.removeAll()
+        // 未授权时不读取窗口信息，系统授权只由用户点击触发。
         guard CGPreflightScreenCaptureAccess() else {
+            targets.removeAll()
+            displays.removeAll()
             return Catalog(granted: false, canHideCursor: true, supportsAudio: true)
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        try Task.checkCancellation()
 
-        // 过滤自己的宿主、桌面装饰和过小的浮层，窗口标识只在原生端使用。
-        let windows = content.windows.compactMap { window -> Window? in
+        // AppKit 提供名称与缩放。采集和点选均用屏幕左上角坐标，兼容负坐标副屏。
+        targets.removeAll()
+        displays.removeAll()
+        let screens = NSScreen.screens.compactMap { screen -> Display? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  let display = content.displays.first(where: { $0.displayID == number.uint32Value }) else { return nil }
+            let frame = display.frame
+            let source = Source(
+                id: UUID().uuidString,
+                name: screen.localizedName,
+                x: Int(frame.minX),
+                y: Int(frame.minY),
+                width: Int(frame.width),
+                height: Int(frame.height),
+                scale: Double(screen.backingScaleFactor)
+            )
+            let item = Display(systemID: number.int64Value, source: source)
+            displays[source.id] = item
+            return item
+        }
+
+        // 遮挡窗口仍可从下拉列表中选择，排除本应用和桌面装饰层。
+        let ordered = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let ids = ordered.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+        let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        let windows = content.windows.sorted {
+            (order[$0.windowID] ?? Int.max) < (order[$1.windowID] ?? Int.max)
+        }.compactMap { window -> Source? in
             guard let app = window.owningApplication, app.processID != getpid(),
                   isRecordableWindow(layer: window.windowLayer, frame: window.frame) else { return nil }
             let id = UUID().uuidString
@@ -44,11 +74,23 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
             let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let name = title.isEmpty || title == app.applicationName
                 ? app.applicationName : "\(app.applicationName) · \(title)"
-            return Window(
-                id: id, name: name, width: Int(window.frame.width), height: Int(window.frame.height)
+            return Source(
+                id: id,
+                name: name,
+                x: Int(window.frame.minX),
+                y: Int(window.frame.minY),
+                width: Int(window.frame.width),
+                height: Int(window.frame.height),
+                scale: Double(SCContentFilter(desktopIndependentWindow: window).pointPixelScale)
             )
         }
-        return Catalog(granted: true, canHideCursor: true, supportsAudio: true, windows: windows)
+        return Catalog(
+            granted: true,
+            canHideCursor: true,
+            supportsAudio: true,
+            displays: screens,
+            windows: windows
+        )
     }
 
     /// 请求 macOS 屏幕录制权限。
@@ -66,12 +108,16 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         }
     }
 
-    /// 重新核对窗口与所属进程，使用独立窗口过滤器保留遮挡下的画面。
+    /// 授权结束后重新核对目标，来源失效时绝不自动改录整屏。
     func start(request: Request) async throws {
-        // 刷新、撤销授权和来源消失都不能扩大采集范围。
-        guard active == nil, let notify, CGPreflightScreenCaptureAccess(),
-              let selected = targets[request.sourceID], let owner = selected.owningApplication
-        else { throw recordingError("请检查屏幕录制权限并重新选择窗口。") }
+        // 录制按键只在指定窗口模式下可用，不扩大到整个桌面的输入。
+        guard active == nil, let notify, CGPreflightScreenCaptureAccess() else {
+            throw recordingError("请检查屏幕录制权限并重新选择目标。")
+        }
+        guard !request.showKeys || request.mode == "window" else {
+            throw recordingError("捕捉键盘事件目前仅支持指定窗口。")
+        }
+
         // 只为用户主动开启的功能请求权限，授权结束再复核窗口。
         if request.showKeys && !CGPreflightListenEventAccess() && !CGRequestListenEventAccess() {
             throw recordingError("请在「系统设置 → 隐私与安全性 → 输入监控」中允许本应用并重新打开，或关闭显示按键后重试。")
@@ -82,21 +128,45 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
             }
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        guard let window = content.windows.first(where: {
-            $0.windowID == selected.windowID && $0.owningApplication?.processID == owner.processID
-        }) else { throw recordingError("目标窗口已关闭或最小化，请刷新后重新选择。") }
-        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let filter: SCContentFilter
+        let audioDisplay: SCDisplay?
+        var keyTarget: (pid: pid_t, id: CGWindowID)?
+        if request.mode == "window" {
+            // 只按原进程和窗口编号匹配，保留被其他应用遮挡时的独立窗口采集。
+            guard let selected = targets[request.sourceID], let owner = selected.owningApplication,
+                  let window = content.windows.first(where: {
+                      $0.windowID == selected.windowID && $0.owningApplication?.processID == owner.processID
+                  }) else { throw recordingError("目标窗口已关闭或最小化，请重新选择。") }
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            audioDisplay = content.displays.first
+            if request.showKeys { keyTarget = (owner.processID, window.windowID) }
+        } else {
+            // 显示器的尺寸或缩放变化会使框选位置失效，不能沿用旧坐标。
+            guard request.mode == "display" || request.mode == "region",
+                  let selected = displays[request.sourceID],
+                  let display = content.displays.first(where: { Int64($0.displayID) == selected.systemID })
+            else { throw recordingError("显示器已断开，请重新选择。") }
+            let excluded = content.applications.filter { $0.processID == getpid() }
+            filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+            filter.includeMenuBar = true
+            guard Int(filter.contentRect.width) == selected.source.width,
+                  Int(filter.contentRect.height) == selected.source.height,
+                  Double(filter.pointPixelScale) == selected.source.scale else {
+                throw recordingError("显示器设置已变更，请重新选择录制范围。")
+            }
+            audioDisplay = display
+        }
         let config = try configuration(filter, request: request)
 
         // 文件名只来自宿主。原生启动失败时释放写入器，让 Go 处理未完成记录。
         let writer = try VideoWriter(request: request, width: config.width, height: config.height, notify: notify)
         let stream = SCStream(filter: filter, configuration: config, delegate: writer)
         let audio = AudioCapture(writer: writer)
-        let keys = request.showKeys ? KeyDisplay(pid: owner.processID, windowID: window.windowID, writer: writer) : nil
+        let keys = keyTarget.map { KeyDisplay(pid: $0.pid, windowID: $0.id, writer: writer) }
         do {
-            // 窗口流只负责画面，避免重复混入窗口所属应用的声音。
+            // 画面流与系统声音独立，三种模式使用相同的混音流程。
             try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
-            try await audio.start(request: request, display: content.displays.first)
+            try await audio.start(request: request, display: audioDisplay)
             try keys?.start()
             try await stream.startCapture()
             active = (request.sessionID, stream, audio, keys, writer)
@@ -108,17 +178,27 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         }
     }
 
-    /// 以窗口当前的 Retina 倍率计算偶数编码尺寸。
+    /// 先裁切显示器内的逻辑坐标，再按 Retina 倍率计算偶数编码尺寸。
     private func configuration(_ filter: SCContentFilter, request: Request) throws -> SCStreamConfiguration {
+        // 只允许在所选显示器内截取有效的矩形。
+        let config = SCStreamConfiguration()
+        var size = filter.contentRect.size
+        if request.mode == "region" {
+            let region = request.region
+            let rect = CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
+            guard region.width >= 32, region.height >= 32, CGRect(origin: .zero, size: size).contains(rect)
+            else { throw recordingError("选区无效，请重新框选。") }
+            config.sourceRect = rect
+            size = rect.size
+        }
+
         // 保留原生分辨率，超过编码上限时等比缩小。
-        let size = filter.contentRect.size
-        guard size.width >= 32, size.height >= 32 else { throw recordingError("录制窗口太小。") }
+        guard size.width >= 32, size.height >= 32 else { throw recordingError("录制目标太小。") }
         let scale = min(
             CGFloat(filter.pointPixelScale),
             4096 / max(size.width, size.height),
             sqrt((4096 * 2304) / (size.width * size.height))
         )
-        let config = SCStreamConfiguration()
         config.width = Int(size.width * scale) / 2 * 2
         config.height = Int(size.height * scale) / 2 * 2
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
@@ -129,8 +209,10 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         if !request.showKeys { config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2 }
         // 只改变采集流里的指针，桌面操作保持不变。
         config.showsCursor = !request.hideCursor
-        config.ignoreShadowsSingleWindow = true
-        config.ignoreGlobalClipSingleWindow = true
+        if request.mode == "window" {
+            config.ignoreShadowsSingleWindow = true
+            config.ignoreGlobalClipSingleWindow = true
+        }
         config.preservesAspectRatio = true
         return config
     }

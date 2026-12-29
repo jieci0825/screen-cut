@@ -4,7 +4,9 @@ export type {
     Catalog,
     JobSnapshot,
     Original,
+    PreferenceView,
     Range as ClipRange,
+    Region,
     Snapshot as RecordingSnapshot,
-    StartOptions,
+    Source,
 } from './mygo'

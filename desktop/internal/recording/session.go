@@ -17,9 +17,19 @@ type Engine interface {
 	Inspect(path string) (project.Media, error)
 }
 
-// StartOptions 在开始时固定窗口、鼠标、按键和声音选项，整个会话共用这份选择。
+// Region 是相对于目标显示器的矩形，只有选区录制才会使用。
+type Region struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// StartOptions 在开始时固定来源、范围、鼠标、按键和声音选项。
 type StartOptions struct {
+	Mode        string `json:"mode"`
 	SourceID    string `json:"sourceId"`
+	Region      Region `json:"region"`
 	HideCursor  bool   `json:"hideCursor"`
 	ShowKeys    bool   `json:"showKeys"`
 	SystemAudio bool   `json:"systemAudio"`
@@ -114,9 +124,9 @@ func (c *Controller) Snapshot() Snapshot {
 
 // Start 在发起系统调用之前占用录制会话。
 func (c *Controller) Start(options StartOptions, name string) (Snapshot, error) {
-	// 窗口引用必须来自宿主刚刚读取的列表。
+	// 来源引用必须来自宿主刚刚读取的列表。
 	if options.SourceID == "" || name == "" {
-		return Snapshot{}, errors.New("请刷新并选择窗口")
+		return Snapshot{}, errors.New("请刷新并选择录制目标")
 	}
 	result := make(chan Snapshot, 1)
 	c.queue <- func() {
@@ -303,7 +313,7 @@ func (c *Controller) waitForStop(s *session, path string) {
 					c.view.Bytes = info.Size()
 				}
 				if c.view.State == Starting && time.Since(s.started) >= 10*time.Second {
-					c.view.Warning = "等待首帧超时，请检查窗口是否最小化"
+					c.view.Warning = "等待首帧超时，请检查录制目标是否可用"
 					c.requestStop()
 				}
 				c.publish()

@@ -1,478 +1,760 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import {
     AppWindow,
     Check,
-    Circle,
-    Film,
-    Keyboard,
-    KeyboardOff,
-    Mic,
-    MicOff,
-    MousePointer2,
-    MousePointer2Off,
+    ChevronDown,
+    Clock3,
+    Frame,
+    Gauge,
+    GripVertical,
+    Monitor,
+    RectangleHorizontal,
     RefreshCw,
-    Search,
+    Scan,
     ShieldCheck,
-    Square,
-    Volume2,
-    VolumeOff,
+    Timer,
+    X,
 } from 'lucide-vue-next'
+import { currentWindow } from 'mygo-runtime'
 
 import { desktopApi } from '../bridge'
-import { errorMessage, formatSize, formatTime } from '../format'
+import { errorMessage, formatDimensions } from '../format'
+import SelectionOverlay from './selection-overlay.vue'
+import { useCaptureOptions } from './use-capture-options'
+import WindowList from './window-list.vue'
 
-import type { Catalog, RecordingSnapshot, StartOptions } from '../bridge'
+import type { Catalog, Region, Source } from '../bridge'
 
-type RecordingSwitch = Exclude<keyof StartOptions, 'sourceId'>
+type Mode = (typeof MODES)[number]['id']
+type PanelPosition = {
+    left: string
+    top: string
+}
 
-const props = defineProps<{
-    view: RecordingSnapshot
-    pending: boolean
-    issue: string
-}>()
-const emit = defineEmits<{
-    start: [options: StartOptions]
-    stop: []
-    edit: []
-}>()
+const EMPTY_REGION: Region = {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+}
+const MODES = [
+    {
+        id: 'display',
+        name: '全屏',
+        icon: Monitor,
+    },
+    {
+        id: 'region',
+        name: '选区',
+        icon: Scan,
+    },
+    {
+        id: 'window',
+        name: '窗口',
+        icon: AppWindow,
+    },
+] as const
 
 const appName = document.title
+const panel = useTemplateRef<HTMLElement>('panel')
 const catalog = shallowRef<Catalog>()
+const mode = ref<Mode>('display')
+const displayId = ref('')
+const windowId = ref('')
+const region = ref<Region>()
+const choosingWindow = ref(false)
+const dragging = ref(false)
 const loading = ref(false)
-const sourceId = ref('')
-const query = ref('')
-const sourceError = ref('')
-const shouldHideCursor = useRecordingSwitch('hideCursor', false)
-const isKeyDisplayEnabled = useRecordingSwitch('showKeys', false)
-const isSystemAudioEnabled = useRecordingSwitch('systemAudio', true)
-const isMicrophoneEnabled = useRecordingSwitch('microphone', false)
+const pending = ref(false)
+const issue = ref('')
+const position = ref<PanelPosition>()
+let offset: Pick<Region, 'x' | 'y'> | undefined
 
-const isCursorEnabled = computed(() => !catalog.value?.canHideCursor || !shouldHideCursor.value)
-const active = computed(() => props.view.state !== 'idle')
-const status = computed(() => {
-    if (props.view.state === 'starting') return '正在等待首帧'
-    if (props.view.state === 'finishing') return '正在保存原片'
-    return '正在录制'
+const { options, switches } = useCaptureOptions(catalog, mode)
+const screen = computed(() => catalog.value?.displays.find((item) => item.id === displayId.value))
+const selected = computed(() => catalog.value?.windows.find((item) => item.id === windowId.value))
+const target = computed(() => (mode.value === 'window' ? selected.value : screen.value))
+const size = computed(() => {
+    // 预选尺寸显示来源的实际像素范围，编码器会按设备上限等比适配。
+    const source = target.value
+    const bounds = mode.value === 'region' ? region.value : source
+    if (!source || !bounds) return '—'
+    return formatDimensions(bounds, source.scale)
 })
-const sources = computed(() => {
-    const keyword = query.value.trim().toLowerCase()
-    return catalog.value?.windows.filter((item) => item.name.toLowerCase().includes(keyword)) ?? []
+const canStart = computed(() => {
+    if (loading.value || pending.value || dragging.value || !catalog.value?.granted || !target.value) return false
+    return mode.value !== 'region' || !!region.value
 })
-const selected = computed(() => sources.value.find((item) => item.id === sourceId.value))
-const problem = computed(() => sourceError.value || props.issue || props.view.message || props.view.warning)
-const audioSummary = computed(() => {
-    // 重载后以宿主已经确认的录制选项为准。
-    const { systemAudio, microphone } = props.view.options
-    if (systemAudio && microphone) return '系统声音 + 麦克风'
-    if (systemAudio) return '系统声音'
-    return microphone ? '麦克风' : '仅画面'
+const hint = computed(() => {
+    if (choosingWindow.value) return '也可以直接点击桌面上的窗口'
+    if (mode.value === 'region') return region.value ? '拖动选区移动，拖动控制点调整大小' : '在屏幕上拖动框选'
+    if (mode.value === 'window') return selected.value ? '仅录制所选窗口，可被其他窗口遮挡' : '点击桌面窗口或从列表选择'
+    return '录制当前显示器的全部画面'
 })
 
-/** 恢复录制开关，并在用户切换时保存到本机。 */
-function useRecordingSwitch(name: RecordingSwitch, defaultValue: boolean) {
-    // 没有本地偏好时沿用上次录制的选择，首次打开才使用默认值。
-    const key = `screen-cut:recording:${name}`
-    const isEnabled = ref(props.view.sessionId ? props.view.options[name] : defaultValue)
-    try {
-        const saved = localStorage.getItem(key)
-        if (saved === 'true' || saved === 'false') isEnabled.value = saved === 'true'
-    } catch {
-        // 本地存储不可用时仍允许录制。
-    }
-
-    // 只保存用户改过的开关，避免平台能力限制覆盖偏好。
-    watch(isEnabled, (value) => {
-        try {
-            localStorage.setItem(key, String(value))
-        } catch {
-            // 写入失败不影响本次选择。
-        }
-    })
-    return isEnabled
-}
-
-/** 将本次录屏的画面选项和平台支持的音源交给宿主。 */
-function startRecording() {
-    // 不支持隐藏鼠标或采集声音时，只调整本次提交给宿主的选项。
-    const supportsAudio = catalog.value?.supportsAudio === true
-    emit('start', {
-        sourceId: sourceId.value,
-        hideCursor: !isCursorEnabled.value,
-        showKeys: isKeyDisplayEnabled.value,
-        systemAudio: supportsAudio && isSystemAudioEnabled.value,
-        microphone: supportsAudio && isMicrophoneEnabled.value,
-    })
-}
-
-/** 更新窗口列表，每次枚举后都要求用户重新选择有效引用。 */
+/** 读取可用来源，刷新后必须重新选择窗口或区域。 */
 async function refresh(requestAccess = false) {
-    // 首次进入只查询权限，点击授权后才请求系统弹窗。
-    if (loading.value || active.value) return
+    // 只在用户主动授权时调用系统权限入口。
+    if (loading.value || pending.value) return
     loading.value = true
-    sourceId.value = ''
-    sourceError.value = ''
+    issue.value = ''
     try {
         if (requestAccess) await desktopApi.requestAccess()
-        catalog.value = await desktopApi.sources()
+        const next = await desktopApi.sources()
+        catalog.value = next
+        displayId.value = next.displayId
+        windowId.value = ''
+        region.value = undefined
+        if (next.granted && !screen.value) issue.value = '未找到当前显示器，请重新打开录制面板。'
     } catch (error) {
         catalog.value = undefined
-        sourceError.value = errorMessage(error)
+        issue.value = errorMessage(error)
     } finally {
         loading.value = false
     }
 }
 
-watch(active, (value) => {
-    // 启动失败或用户提前取消后，重新核对窗口列表。
-    if (!value) void refresh()
+/** 移动整个面板，切换成功后才使用新显示器的选区坐标。 */
+async function switchDisplay(id: string) {
+    // 已有的窗口和矩形不能自动应用到另一块屏幕。
+    if (loading.value || pending.value || id === displayId.value) return
+    loading.value = true
+    issue.value = ''
+    try {
+        await desktopApi.selectDisplay(id)
+        displayId.value = id
+        region.value = undefined
+        windowId.value = ''
+        resetPosition()
+    } catch (error) {
+        issue.value = errorMessage(error)
+    } finally {
+        loading.value = false
+    }
+}
+
+/** 模式切换保留本屏上已明确选中的目标，重新进入时仍可调整。 */
+function selectMode(next: Mode) {
+    // 点击已经选中的窗口模式也可以展开列表。
+    choosingWindow.value = next === 'window' && mode.value === next && !choosingWindow.value
+    mode.value = next
+    issue.value = ''
+}
+
+/** 点击窗口列表中的任一项，切换到窗口中心所在的显示器。 */
+async function selectWindow(item: Source) {
+    // 跨屏窗口仍按完整窗口录制，不把高亮交集当作录制范围。
+    const x = item.x + item.width / 2
+    const y = item.y + item.height / 2
+    const display = catalog.value?.displays.find(
+        (entry) => x >= entry.x && x < entry.x + entry.width && y >= entry.y && y < entry.y + entry.height,
+    )
+    if (display && display.id !== displayId.value) {
+        await switchDisplay(display.id)
+        if (display.id !== displayId.value) return
+    }
+    windowId.value = item.id
+    choosingWindow.value = false
+}
+
+/** 交给宿主启动采集，面板关闭不会中止已提交的会话。 */
+async function startRecording() {
+    // 点击开始时再提交未被平台限制的选项，禁止无效选区回退为全屏。
+    if (!canStart.value || !target.value) return
+    pending.value = true
+    issue.value = ''
+    try {
+        await desktopApi.start({
+            mode: mode.value,
+            sourceId: target.value.id,
+            region: mode.value === 'region' && region.value ? region.value : EMPTY_REGION,
+            ...options.value,
+        })
+    } catch (error) {
+        issue.value = errorMessage(error)
+        pending.value = false
+    }
+}
+
+/** 按住抓手时只移动控制面板，不改变录制范围。 */
+function beginMove(event: PointerEvent) {
+    // 以点击位置为锚点，避免从居中定位切到绝对定位时跳动。
+    if (event.button !== 0 || !event.isPrimary || !panel.value) return
+    const rect = panel.value.getBoundingClientRect()
+    offset = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+    }
+    const handle = event.currentTarget as HTMLElement
+    handle.setPointerCapture(event.pointerId)
+}
+
+/** 把拖动的控制面板限制在可见桌面内，始终能点击关闭。 */
+function movePanel(event: PointerEvent) {
+    // 预留少量边距，避免面板贴住屏幕边缘。
+    if (!offset || !panel.value) return
+    const rect = panel.value.getBoundingClientRect()
+    position.value = {
+        left: Math.max(8, Math.min(innerWidth - rect.width - 8, event.clientX - offset.x)) + 'px',
+        top: Math.max(8, Math.min(innerHeight - rect.height - 8, event.clientY - offset.y)) + 'px',
+    }
+}
+
+/** 更换屏幕时恢复面板默认位置。 */
+function resetPosition() {
+    // 上一显示器的面板位置可能超出当前桌面。
+    offset = undefined
+    position.value = undefined
+}
+
+/** Esc 只取消预选，不向录制会话发送停止命令。 */
+function cancel(event: KeyboardEvent) {
+    // 避免系统面板和页面同时响应一次 Esc。
+    if (event.key !== 'Escape') return
+    event.preventDefault()
+    void currentWindow.close()
+}
+
+watch(windowId, (value) => {
+    if (value) choosingWindow.value = false
 })
-onMounted(() => refresh())
+onMounted(() => {
+    window.addEventListener('keydown', cancel)
+    window.addEventListener('resize', resetPosition)
+    void refresh()
+})
+onUnmounted(() => {
+    window.removeEventListener('keydown', cancel)
+    window.removeEventListener('resize', resetPosition)
+})
 </script>
 
 <template>
-    <header class="between">
-        <h1>{{ active ? status : '选择录制窗口' }}</h1>
-        <button
-            v-if="view.original && !active"
-            class="button"
-            @click="emit('edit')"
-        >
-            <Film />
-            上次录屏
-        </button>
-        <span
-            v-else
-            class="row muted"
-        >
-            <template v-if="active">
-                {{ audioSummary }} · {{ view.options.hideCursor ? '隐藏鼠标' : '录制鼠标' }} ·
-                <template v-if="view.options.showKeys">显示按键 · </template>
-            </template>
-            <template v-else-if="catalog && !catalog.supportsAudio">仅画面 · </template>
-            MP4 · 30 fps 上限
-        </span>
-    </header>
+    <SelectionOverlay
+        v-if="catalog?.granted && screen && !loading"
+        :key="mode + displayId"
+        v-model:region="region"
+        v-model:window-id="windowId"
+        :mode="mode"
+        :screen="screen"
+        :windows="catalog.windows"
+        @dragging="dragging = $event"
+    />
+    <div
+        v-else
+        class="backdrop"
+    ></div>
 
     <section
-        v-if="active"
-        class="empty session"
+        ref="panel"
+        aria-label="录制设置"
+        class="panel"
+        :class="{
+            placed: position,
+            dragging,
+        }"
+        :style="position"
+        @contextmenu.prevent
     >
-        <div
-            :class="{ spinning: view.state !== 'finishing' }"
-            class="signal"
-        ></div>
-        <strong class="timer">{{ formatTime(view.elapsedUs) }}</strong>
-        <p class="truncate">{{ view.source }}</p>
-        <p class="muted">{{ formatSize(view.bytes) }} · 已写入 {{ view.frames }} 帧 · 丢帧 {{ view.dropped }}</p>
-        <button
-            :disabled="pending || view.state === 'finishing'"
-            class="button record"
-            @click="emit('stop')"
-        >
-            <Square fill="currentColor" />
-            {{ view.state === 'finishing' ? '正在收尾…' : '停止并保存' }}
-        </button>
-    </section>
-
-    <template v-else>
-        <div class="row">
-            <label class="row search">
-                <Search />
-                <input
-                    v-model="query"
-                    type="search"
-                    placeholder="搜索应用或窗口标题"
-                    aria-label="搜索应用或窗口标题"
-                />
-            </label>
-            <button
-                :disabled="loading || pending"
-                class="button"
-                @click="refresh()"
-            >
-                <RefreshCw :class="{ spinning: loading }" />
-                刷新
-            </button>
-        </div>
-        <section class="catalog">
+        <header class="toolbar">
             <div
-                v-if="loading"
-                class="empty muted"
+                title="拖动面板"
+                class="grip"
+                @pointerdown="beginMove"
+                @pointermove="movePanel"
+                @lostpointercapture="offset = undefined"
             >
-                正在读取窗口…
+                <GripVertical />
             </div>
             <div
-                v-else-if="catalog && !catalog.granted"
-                class="empty"
+                role="group"
+                aria-label="录制方式"
+                class="modes"
             >
-                <ShieldCheck />
-                <h2>允许 {{ appName }} 录制屏幕</h2>
-                <p class="muted">在系统设置中允许屏幕录制，按提示重新打开应用后刷新列表。</p>
+                <button
+                    v-for="item in MODES"
+                    :key="item.id"
+                    :aria-pressed="mode === item.id"
+                    :disabled="loading || pending"
+                    @click="selectMode(item.id)"
+                >
+                    <component :is="item.icon" />
+                    {{ item.name }}
+                </button>
+            </div>
+
+            <button
+                v-if="mode === 'window' && screen"
+                :title="selected?.name || '搜索应用或窗口'"
+                :aria-expanded="choosingWindow"
+                :disabled="loading || pending"
+                class="source"
+                @click="choosingWindow = !choosingWindow"
+            >
+                <span class="truncate">{{ selected?.name || '选择窗口' }}</span>
+                <ChevronDown :class="{ flipped: choosingWindow }" />
+            </button>
+            <label
+                v-else-if="catalog && screen"
+                :title="screen.name"
+                class="source"
+            >
+                <span class="truncate">{{ screen.name }}</span>
+                <template v-if="catalog.displays.length > 1">
+                    <ChevronDown />
+                    <select
+                        :value="displayId"
+                        :disabled="loading || pending"
+                        aria-label="选择显示器"
+                        @change="switchDisplay(($event.target as HTMLSelectElement).value)"
+                    >
+                        <option
+                            v-for="(item, index) in catalog.displays"
+                            :key="item.id"
+                            :value="item.id"
+                        >
+                            {{ index + 1 }} · {{ item.name }} ({{ formatDimensions(item, item.scale) }})
+                        </option>
+                    </select>
+                </template>
+            </label>
+            <span
+                v-else
+                class="source"
+            ></span>
+            <button
+                :disabled="loading || pending"
+                aria-label="刷新录制来源"
+                title="刷新录制来源"
+                class="icon"
+                @click="refresh()"
+            >
+                <RefreshCw />
+            </button>
+            <button
+                aria-label="取消录制"
+                title="取消录制 (Esc)"
+                class="icon"
+                @click="currentWindow.close()"
+            >
+                <X />
+            </button>
+        </header>
+
+        <div
+            v-if="loading"
+            class="empty message"
+        >
+            正在读取显示器和窗口…
+        </div>
+        <div
+            v-else-if="!catalog || !catalog.granted || !screen"
+            class="empty message"
+        >
+            <ShieldCheck />
+            <template v-if="catalog && !catalog.granted">
+                <strong>允许 {{ appName }} 录制屏幕</strong>
+                <small>请在系统设置中允许屏幕录制，按系统提示重新打开应用。</small>
                 <button
                     class="button primary"
                     @click="refresh(true)"
                 >
                     授权录屏
                 </button>
-            </div>
-            <div
-                v-else-if="!sources.length"
-                class="empty muted"
-            >
-                {{ query ? '没有匹配的窗口，请调整搜索内容。' : '暂无可录制的窗口，请打开目标窗口后刷新。' }}
-            </div>
+            </template>
+            <template v-else>
+                <p role="alert">{{ issue || '暂无可用的录制来源' }}</p>
+                <button
+                    class="button primary"
+                    @click="refresh()"
+                >
+                    重新读取
+                </button>
+            </template>
+        </div>
+        <template v-else>
+            <WindowList
+                v-if="choosingWindow"
+                :windows="catalog.windows"
+                :selected-id="windowId"
+                @select="selectWindow"
+            />
             <div
                 v-else
-                aria-label="可录制窗口"
-                class="list"
+                class="controls"
             >
-                <button
-                    v-for="source in sources"
-                    :key="source.id"
-                    :title="source.name"
-                    :aria-pressed="source.id === sourceId"
-                    :disabled="pending"
-                    class="window"
-                    @click="sourceId = source.id"
+                <div class="switches">
+                    <button
+                        v-for="item in switches"
+                        :key="item.label"
+                        :title="item.unavailable || item.label"
+                        role="switch"
+                        :aria-checked="item.checked"
+                        :disabled="pending || !!item.unavailable"
+                        @click="item.toggle"
+                    >
+                        <component :is="item.icon" />
+                        {{ item.label }}
+                        <span class="check">
+                            <Check v-if="item.checked" />
+                        </span>
+                    </button>
+                </div>
+                <div class="details">
+                    <div title="录制范围的像素尺寸">
+                        <Frame />
+                        尺寸
+                        <strong>{{ size }}</strong>
+                    </div>
+                    <div
+                        aria-disabled="true"
+                        title="当前录制帧率上限为 30 FPS，暂不支持调整"
+                    >
+                        <Gauge />
+                        帧率
+                        <span>30 FPS</span>
+                    </div>
+                    <div
+                        aria-disabled="true"
+                        title="按来源和编码上限自动适配，暂不支持调整"
+                    >
+                        <RectangleHorizontal />
+                        分辨率
+                        <span>自动</span>
+                    </div>
+                    <div
+                        aria-disabled="true"
+                        title="暂不支持定时录制"
+                        class="unavailable"
+                    >
+                        <Clock3 />
+                        定时录制
+                        <span>暂未开放</span>
+                    </div>
+                    <div
+                        aria-disabled="true"
+                        title="暂不支持倒计时"
+                        class="unavailable"
+                    >
+                        <Timer />
+                        倒计时
+                        <span>暂未开放</span>
+                    </div>
+                </div>
+                <div class="action">
+                    <button
+                        :disabled="!canStart"
+                        aria-label="开始录制"
+                        @click="startRecording"
+                    >
+                        <span class="record-dot"></span>
+                        {{ pending ? '正在启动' : '开始录制' }}
+                    </button>
+                </div>
+            </div>
+
+            <footer>
+                <div class="between">
+                    <span>{{ hint }}</span>
+                    <span>Esc 取消</span>
+                </div>
+                <p v-if="!choosingWindow && options.systemAudio">
+                    会录入其他应用的声音。{{ options.microphone ? '建议戴耳机，减少回声。' : '' }}
+                </p>
+                <p v-if="!choosingWindow && options.showKeys">按键会显示在原片中，请注意密码等敏感信息。</p>
+                <p
+                    v-if="issue"
+                    role="alert"
+                    class="notice"
                 >
-                    <AppWindow />
-                    <span class="truncate">{{ source.name }}</span>
-                    <small>{{ source.width }} × {{ source.height }}</small>
-                    <Check v-if="source.id === sourceId" />
-                </button>
-            </div>
-        </section>
-        <div
-            v-if="catalog?.granted"
-            class="row options"
-        >
-            <button
-                role="switch"
-                aria-label="录制鼠标"
-                :aria-checked="isCursorEnabled"
-                :disabled="loading || pending || !catalog.canHideCursor"
-                title="仅影响视频中的鼠标指针"
-                class="button"
-                @click="shouldHideCursor = !shouldHideCursor"
-            >
-                <MousePointer2 v-if="isCursorEnabled" />
-                <MousePointer2Off v-else />
-                录制鼠标 · {{ isCursorEnabled ? '开' : '关' }}
-            </button>
-            <button
-                role="switch"
-                aria-label="显示按键"
-                :aria-checked="isKeyDisplayEnabled"
-                :aria-describedby="isKeyDisplayEnabled ? 'keys-notice' : undefined"
-                :disabled="loading || pending"
-                class="button"
-                @click="isKeyDisplayEnabled = !isKeyDisplayEnabled"
-            >
-                <Keyboard v-if="isKeyDisplayEnabled" />
-                <KeyboardOff v-else />
-                显示按键 · {{ isKeyDisplayEnabled ? '开' : '关' }}
-            </button>
-            <button
-                v-if="catalog.supportsAudio"
-                role="switch"
-                aria-label="系统声音"
-                :aria-checked="isSystemAudioEnabled"
-                :disabled="loading || pending"
-                class="button"
-                @click="isSystemAudioEnabled = !isSystemAudioEnabled"
-            >
-                <Volume2 v-if="isSystemAudioEnabled" />
-                <VolumeOff v-else />
-                系统声音 · {{ isSystemAudioEnabled ? '开' : '关' }}
-            </button>
-            <button
-                v-if="catalog.supportsAudio"
-                role="switch"
-                aria-label="麦克风"
-                :aria-checked="isMicrophoneEnabled"
-                :disabled="loading || pending"
-                class="button"
-                @click="isMicrophoneEnabled = !isMicrophoneEnabled"
-            >
-                <Mic v-if="isMicrophoneEnabled" />
-                <MicOff v-else />
-                麦克风 · {{ isMicrophoneEnabled ? '开' : '关' }}
-            </button>
-            <div class="hints">
-                <small v-if="!catalog.canHideCursor">当前系统不支持隐藏鼠标指针。</small>
-                <small v-if="catalog.supportsAudio && isSystemAudioEnabled">
-                    会录入其他应用的声音。{{ isMicrophoneEnabled ? '建议戴耳机，减少回声。' : '' }}
-                </small>
-                <small v-else-if="catalog.supportsAudio">
-                    {{ isMicrophoneEnabled ? '只录制默认麦克风的声音。' : '仅录制画面。' }}
-                </small>
-                <small
-                    v-if="isKeyDisplayEnabled"
-                    id="keys-notice"
-                    role="status"
-                >
-                    在目标窗口按下的键会显示在原片中，请注意密码等敏感信息。
-                </small>
-            </div>
-        </div>
-        <footer class="between">
-            <div class="summary">
-                <strong class="truncate">{{ selected?.name || '请选择一个窗口' }}</strong>
-                <p class="muted">可用其他窗口遮挡目标。最小化或暂停绘制可能导致画面停顿。</p>
-            </div>
-            <button
-                :disabled="!selected || loading || pending"
-                class="button record"
-                @click="startRecording"
-            >
-                <Circle fill="currentColor" />
-                开始录制
-            </button>
-        </footer>
-    </template>
-    <p
-        v-if="problem"
-        role="alert"
-        class="notice"
-    >
-        {{ problem }}
-    </p>
+                    {{ issue }}
+                </p>
+            </footer>
+        </template>
+    </section>
 </template>
 
 <style scoped>
-.search,
-.catalog,
-.session {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    border-radius: var(--radius-large);
+.backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgb(4 11 23 / 20%);
 }
 
-.search {
-    flex: 1;
-    color: var(--muted);
-    padding-inline: 12px;
-    height: 36px;
-}
-
-.search:focus-within {
-    border-color: var(--accent);
-}
-
-input {
-    flex: 1;
-    appearance: none;
-    border: 0;
-    outline: 0;
-    color: var(--text);
-    background: transparent;
-}
-
-.catalog {
-    flex: 1;
-    min-height: 130px;
-    display: flex;
-    padding: 5px;
-}
-
-.list {
-    flex: 1;
-    min-width: 0;
+.panel {
+    position: fixed;
+    left: 50%;
+    bottom: clamp(12px, min(8vh, 100vh - 340px), 84px);
+    transform: translateX(-50%);
+    width: min(540px, calc(100vw - 16px));
+    max-height: calc(100vh - 32px);
     overflow: auto;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text);
+    background: rgb(33 36 42 / 96%);
+    border: 1px solid rgb(255 255 255 / 24%);
+    border-radius: var(--radius-large);
+    box-shadow: 0 2px 6px rgb(0 0 0 / 16%), 0 14px 50px rgb(0 0 0 / 34%);
+    transition: opacity 100ms;
 }
 
-.window {
-    display: grid;
-    grid-template-columns: 28px 1fr auto 18px;
-    text-align: left;
-    width: 100%;
-    padding: 14px;
-    gap: 12px;
+.placed {
+    bottom: auto;
+    transform: none;
 }
 
-.window svg:first-child,
-.empty > svg {
-    width: 24px;
-    height: 24px;
-    color: var(--accent);
+.dragging {
+    opacity: 0;
+    pointer-events: none;
 }
 
-.window[aria-pressed='true'],
-.options button[aria-checked='true'] {
-    background: var(--tint);
-    color: var(--accent);
+.toolbar,
+.modes,
+.source,
+.switches button,
+.details > div,
+.check,
+.grip {
+    display: flex;
+    align-items: center;
 }
 
-.options button[aria-checked='true'] {
-    border-color: var(--accent);
+.toolbar {
+    padding: 9px 10px 9px 4px;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
 }
 
-.options {
-    flex-wrap: wrap;
-    row-gap: 6px;
+.grip {
+    height: 32px;
+    justify-content: center;
+    color: var(--muted);
+    padding-inline: 2px;
+    cursor: grab;
+    touch-action: none;
 }
 
-.hints {
-    display: grid;
-    flex-basis: 100%;
+.grip:active {
+    cursor: grabbing;
 }
 
-.hints:empty {
-    display: none;
+.modes {
+    padding: 3px;
+    background: rgb(0 0 0 / 23%);
+    border-radius: var(--radius-large);
+    gap: 2px;
 }
 
-.summary {
+.modes button {
+    min-height: 28px;
+    padding: 0 11px;
+    color: var(--muted);
+    gap: 5px;
+}
+
+.modes [aria-pressed='true'] {
+    color: white;
+    background: #505762;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 20%), inset 0 1px rgb(255 255 255 / 12%);
+}
+
+.source {
+    position: relative;
+    flex: 1;
     min-width: 0;
-    display: grid;
-    gap: 3px;
+    justify-content: center;
+    margin-inline: 4px;
+    padding: 5px 8px;
+    font-size: 12px;
+    gap: 4px;
+    color: var(--muted);
 }
 
-.record {
-    min-width: 144px;
-    min-height: 42px;
-    font-size: 15px;
-}
-
-.record svg {
+.source svg {
     width: 14px;
-    height: 14px;
 }
 
-.session {
-    min-width: 0;
-    padding: 24px;
+.flipped {
+    transform: rotate(180deg);
 }
 
-.session .truncate {
-    max-width: 100%;
+.source:has(select):hover {
+    background: var(--fill);
+    border-radius: var(--radius-base);
 }
 
-.session button {
-    margin-top: 18px;
+.source:focus-within {
+    outline: 2px solid var(--accent);
+    border-radius: var(--radius-base);
 }
 
-.timer {
-    font-size: 64px;
-    line-height: 1.1;
-    font-weight: 550;
-    letter-spacing: -2px;
+.source select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    opacity: 0;
+    cursor: pointer;
 }
 
-.signal {
-    width: 34px;
-    height: 34px;
-    background: conic-gradient(#de354b 75%, transparent 75%);
-    mask: radial-gradient(transparent 52%, black 55% 67%, transparent 70%);
+.icon {
+    flex: none;
+    width: 28px;
+    height: 28px;
 }
 
-.spinning {
-    animation: spin 1.8s linear infinite;
+.icon svg {
+    width: 16px;
+    height: 16px;
 }
 
-@keyframes spin {
-    to {
-        transform: rotate(360deg);
+.message {
+    padding: 20px;
+    min-height: 168px;
+    gap: 9px;
+}
+
+.message > svg {
+    width: 27px;
+    height: 27px;
+    color: var(--accent);
+}
+
+.controls {
+    display: grid;
+    grid-template-columns: 1fr 1.1fr 94px;
+    padding: 12px 0;
+    min-height: 184px;
+}
+
+.switches,
+.details {
+    display: grid;
+    align-items: stretch;
+    padding-inline: 10px;
+    border-right: 1px solid var(--border);
+}
+
+.switches button,
+.details > div {
+    justify-content: start;
+    padding-inline: 8px;
+    gap: 8px;
+    white-space: nowrap;
+    font-weight: 450;
+}
+
+.check {
+    margin-left: auto;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid var(--muted);
+    border-radius: var(--radius-small);
+}
+
+[aria-checked='true'] .check {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #132c40;
+}
+
+.check svg {
+    width: 13px;
+    height: 13px;
+    stroke-width: 3;
+}
+
+.details svg {
+    color: var(--muted);
+    width: 16px;
+    height: 16px;
+}
+
+.details span,
+.details strong {
+    margin-left: auto;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.details span {
+    min-width: 62px;
+    text-align: center;
+    padding: 2px 6px;
+    background: var(--fill);
+    border-radius: var(--radius-small);
+}
+
+.unavailable {
+    opacity: 0.55;
+}
+
+.action {
+    display: grid;
+    place-items: center;
+}
+
+.action button {
+    padding: 9px 8px;
+    gap: 10px;
+    flex-direction: column;
+    font-size: 12px;
+}
+
+.record-dot {
+    width: 48px;
+    height: 48px;
+    border: 4px solid white;
+    background: radial-gradient(circle, #ff4657 47%, #fff 50%);
+    clip-path: circle(50%);
+}
+
+.action button:enabled:hover .record-dot {
+    background: radial-gradient(circle, #ff3547 56%, #fff 59%);
+}
+
+footer {
+    padding: 8px 18px;
+    font-size: 12px;
+    line-height: 18px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+}
+
+footer p:not(.notice) {
+    font-size: 11px;
+}
+
+@media (max-width: 495px) {
+    .controls {
+        grid-template-columns: 1fr;
+        padding: 8px;
+    }
+
+    .switches,
+    .details {
+        border: 0;
+        padding: 0;
+        grid-auto-rows: 30px;
+    }
+
+    .modes button {
+        padding: 0 6px;
+    }
+
+    .modes svg {
+        display: none;
+    }
+
+    .action button {
+        flex-direction: row;
+    }
+
+    .record-dot {
+        width: 32px;
+        height: 32px;
     }
 }
 </style>

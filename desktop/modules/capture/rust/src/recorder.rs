@@ -1,7 +1,7 @@
-//! Windows Graphics Capture 的回调仅投递带系统时间戳的 BGRA 画面。
+//! Windows Graphics Capture 在读取像素前按需裁剪，只将选定范围交给编码器。
 use crate::media;
-use crate::mygo::{Error, Request, Stats, Update};
-use crate::Notify;
+use crate::mygo::{Error, Region, Request, Stats, Update};
+use crate::{Notify, Target};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
-use windows_capture::window::Window;
 
 pub struct Recording {
     pub id: String,
@@ -78,8 +77,14 @@ impl Progress {
 }
 
 impl Recording {
-    /// 捕获目标始终是由窗口表选出的 HWND，队列最多容纳三张画面。
-    pub fn start(target: Window, request: Request, notify: Notify) -> Result<Self, Error> {
+    /// 画面队列最多容纳三帧，仅独立窗口录制向按键叠加器提供窗口引用。
+    pub(super) fn start(target: Target, request: Request, notify: Notify) -> Result<Self, Error> {
+        // 显示器尺寸必须保持一致，窗口则允许在录制期间缩放。
+        let (window, display_size) = match target {
+            Target::Window(window, _) => (Some(window), None),
+            Target::Display(_, width, height) => (None, Some((width, height))),
+        };
+        let region = (request.mode == "region").then_some(request.region);
         // 默认捕获设置兼容不支持自定义帧间隔的 Windows 版本。
         let (queue, receiver) = sync_channel(3);
         let progress = Progress {
@@ -104,14 +109,14 @@ impl Recording {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            (queue.clone(), progress.clone()),
+            (queue.clone(), progress.clone(), display_size, region),
         );
         let control = Handler::start_free_threaded(settings).map_err(Error::other)?;
 
         // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
         let status = progress.clone();
         let writer = thread::spawn(move || {
-            let result = media::encode(&request.path, receiver, &status, target);
+            let result = media::encode(&request.path, receiver, &status, window);
             if let Err(message) = &result {
                 status.report(Stats::default(), message.clone());
             }
@@ -149,6 +154,8 @@ struct Handler {
     queue: SyncSender<Message>,
     progress: Progress,
     next_frame: Option<i64>,
+    display_size: Option<(u32, u32)>,
+    region: Option<Region>,
 }
 
 impl Handler {
@@ -166,7 +173,17 @@ impl Handler {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
+
+        // 屏幕配置变化后停止写入，防止沿用错误的坐标或扩大截图范围。
+        if self.display_size.is_some_and(|size| size != (width, height)) {
+            return Err("显示器尺寸已改变，录制已停止".into());
+        }
+        let mut buffer = if let Some(r) = &self.region {
+            frame.buffer_crop(r.x as u32, r.y as u32, (r.x + r.width) as u32, (r.y + r.height) as u32)
+        } else {
+            frame.buffer()
+        }.map_err(|e| e.to_string())?;
+        let (width, height) = (buffer.width(), buffer.height());
         let pixels = if buffer.has_padding() {
             let mut pixels = Vec::new();
             buffer.as_nopadding_buffer(&mut pixels);
@@ -191,7 +208,7 @@ impl Handler {
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (SyncSender<Message>, Progress);
+    type Flags = (SyncSender<Message>, Progress, Option<(u32, u32)>, Option<Region>);
     type Error = String;
 
     /// 绑定本次会话独立的投递端。
@@ -201,6 +218,8 @@ impl GraphicsCaptureApiHandler for Handler {
             queue: ctx.flags.0,
             progress: ctx.flags.1,
             next_frame: None,
+            display_size: ctx.flags.2,
+            region: ctx.flags.3,
         })
     }
 
@@ -218,7 +237,7 @@ impl GraphicsCaptureApiHandler for Handler {
     fn on_closed(&mut self) -> Result<(), String> {
         // 消失的目标不得替换为其他窗口。
         self.progress.show_keys.store(false, Ordering::Release);
-        self.progress.report(Stats::default(), "录制窗口已关闭".into());
+        self.progress.report(Stats::default(), "录制目标已关闭或断开".into());
         Ok(())
     }
 }
