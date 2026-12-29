@@ -70,7 +70,7 @@ func Initialize(d *Desktop) error {
 	}
 	if d.loadErr == nil {
 		d.subscription = d.native.Subscribe(func(update capture.Update) {
-			d.sessions.Update(update.SessionID, recording.Stats(update.Stats), update.Interruption)
+			d.sessions.Update(update.SessionID, recording.Stats(update.Stats), update.Interruption, update.Warning)
 		})
 	}
 	return protocol.HandleFunc("recording", d.serveOriginal)
@@ -101,8 +101,8 @@ func (d *Desktop) RequestAccess() error {
 	return nil
 }
 
-// Start 只接受最近一次授权枚举返回的窗口 ID。
-func (d *Desktop) Start(sourceID string) (recording.Snapshot, error) {
+// Start 只接受最近一次授权枚举返回的窗口和平台支持的音源。
+func (d *Desktop) Start(options recording.StartOptions) (recording.Snapshot, error) {
 	// 新录制不可与退出或当前成品提交竞争。
 	d.gate.Lock()
 	defer d.gate.Unlock()
@@ -112,9 +112,12 @@ func (d *Desktop) Start(sourceID string) (recording.Snapshot, error) {
 	if !d.catalog.Granted {
 		return recording.Snapshot{}, errors.New("请先允许屏幕录制")
 	}
+	if !d.catalog.SupportsAudio && (options.SystemAudio || options.Microphone) {
+		return recording.Snapshot{}, errors.New("当前平台暂不支持录制声音")
+	}
 	for _, window := range d.catalog.Windows {
-		if window.ID == sourceID {
-			return d.sessions.Start(sourceID, window.Name)
+		if window.ID == options.SourceID {
+			return d.sessions.Start(options, window.Name)
 		}
 	}
 	return recording.Snapshot{}, errors.New("窗口列表已更新，请重新选择")

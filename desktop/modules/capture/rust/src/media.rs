@@ -57,6 +57,7 @@ pub fn inspect(path: &str) -> WinResult<Media> {
             width: (size >> 32) as i64,
             height: (size as u32).into(),
             duration_us: (ticks? / 10) as i64,
+            has_audio: reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32).is_ok(),
         })
     }
 }

@@ -18,13 +18,13 @@ func recordingError(_ message: String) -> NSError {
 @MainActor final class MacRecorder: Engine {
     private var targets: [String: SCWindow] = [:]
     private var notify: (@Sendable (Update) -> Void)?
-    private var active: (id: String, stream: SCStream, writer: VideoWriter)?
+    private var active: (id: String, stream: SCStream, audio: AudioCapture, writer: VideoWriter)?
 
     /// 枚举可录制的独立窗口，刷新时使旧引用失效。
     func sources() async throws -> Catalog {
         // 权限不足时不触发系统弹窗。
         targets.removeAll()
-        guard CGPreflightScreenCaptureAccess() else { return Catalog(granted: false) }
+        guard CGPreflightScreenCaptureAccess() else { return Catalog(granted: false, supportsAudio: true) }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
 
         // 过滤自己的宿主、桌面装饰和过小的浮层，窗口标识只在原生端使用。
@@ -40,7 +40,7 @@ func recordingError(_ message: String) -> NSError {
                 id: id, name: name, width: Int(window.frame.width), height: Int(window.frame.height)
             )
         }
-        return Catalog(granted: true, windows: windows)
+        return Catalog(granted: true, supportsAudio: true, windows: windows)
     }
 
     /// 请求 macOS 屏幕录制权限。
@@ -64,6 +64,12 @@ func recordingError(_ message: String) -> NSError {
         guard active == nil, let notify, CGPreflightScreenCaptureAccess(),
               let selected = targets[request.sourceID], let owner = selected.owningApplication
         else { throw recordingError("请检查屏幕录制权限并重新选择窗口。") }
+        // 仅在用户开启麦克风并点击开始后申请授权，授权结束再复核窗口。
+        if request.microphone {
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                throw recordingError("请在「系统设置 → 隐私与安全性 → 麦克风」中允许录音，或关闭麦克风后重试。")
+            }
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let window = content.windows.first(where: {
             $0.windowID == selected.windowID && $0.owningApplication?.processID == owner.processID
@@ -74,11 +80,15 @@ func recordingError(_ message: String) -> NSError {
         // 文件名只来自宿主。原生启动失败时释放写入器，让 Go 处理未完成记录。
         let writer = try VideoWriter(request: request, width: config.width, height: config.height, notify: notify)
         let stream = SCStream(filter: filter, configuration: config, delegate: writer)
+        let audio = AudioCapture(writer: writer)
         do {
+            // 窗口流只负责画面，避免重复混入窗口所属应用的声音。
             try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
+            try await audio.start(request: request, display: content.displays.first)
             try await stream.startCapture()
-            active = (request.sessionID, stream, writer)
+            active = (request.sessionID, stream, audio, writer)
         } catch {
+            await audio.stop()
             writer.cancel()
             throw error
         }
@@ -106,7 +116,6 @@ func recordingError(_ message: String) -> NSError {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         config.preservesAspectRatio = true
-        config.capturesAudio = false
         return config
     }
 
@@ -116,7 +125,9 @@ func recordingError(_ message: String) -> NSError {
         guard let active, active.id == sessionID else { throw recordingError("录制会话已失效。") }
         defer { self.active = nil }
         let end = CMClockGetTime(CMClockGetHostTimeClock())
+        active.writer.stop(at: end)
         try? await active.stream.stopCapture()
+        await active.audio.stop()
         return try await active.writer.finish(at: end)
     }
 
@@ -132,9 +143,14 @@ func recordingError(_ message: String) -> NSError {
         guard duration.isNumeric, duration.seconds > 0, size.width > 0, size.height > 0 else {
             throw recordingError("视频尺寸或时长无效。")
         }
+        // 静音录屏允许没有音轨，只有非零时长的音轨才算成功写入。
+        let audio = try await asset.loadTracks(withMediaType: .audio).first
+        let audioDuration = try await audio?.load(.timeRange).duration
         return Media(
             durationUs: duration.convertScale(1_000_000, method: .default).value,
-            width: Int(size.width), height: Int(size.height)
+            width: Int(size.width),
+            height: Int(size.height),
+            hasAudio: (audioDuration?.seconds ?? 0) > 0
         )
     }
 }

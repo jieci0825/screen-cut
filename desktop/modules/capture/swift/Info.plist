@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>开启麦克风时，Screen Cut 会将你的讲解录入视频。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>开启系统声音时，Screen Cut 会将其他应用播放的声音录入视频。</string>
+</dict>
+</plist>

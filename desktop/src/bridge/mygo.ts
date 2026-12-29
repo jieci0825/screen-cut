@@ -6,6 +6,7 @@ import { bind, event } from "mygo-runtime";
 
 export interface Catalog {
   granted: boolean;
+  supportsAudio: boolean;
   windows: Window[];
 }
 
@@ -27,6 +28,7 @@ export interface Original {
   durationUs: number;
   width: number;
   height: number;
+  hasAudio: boolean;
   bytes: number;
   modified: string;
 }
@@ -46,6 +48,7 @@ export interface Snapshot {
   state: string;
   sessionId: string;
   source: string;
+  options: StartOptions;
   startupUs: number;
   elapsedUs: number;
   bytes: number;
@@ -56,6 +59,12 @@ export interface Snapshot {
   errorCode: string;
   message: string;
   original: Original | null;
+}
+
+export interface StartOptions {
+  sourceId: string;
+  systemAudio: boolean;
+  microphone: boolean;
 }
 
 export interface Window {
@@ -87,8 +96,8 @@ export const Desktop = {
   reveal: bind<[string], void>("Desktop.Reveal", (id: string) => [id]),
   /** Sources 获取当前可录制窗口，未授权时只返回权限状态。 */
   sources: bind<[], Catalog>("Desktop.Sources", () => []),
-  /** Start 只接受最近一次授权枚举返回的窗口 ID。 */
-  start: bind<[string], Snapshot>("Desktop.Start", (sourceID: string) => [sourceID]),
+  /** Start 只接受最近一次授权枚举返回的窗口和平台支持的音源。 */
+  start: bind<[StartOptions], Snapshot>("Desktop.Start", (options: StartOptions) => [options]),
   /** Stop 等待当前会话的公共收尾结果。 */
   stop: bind<[string], void>("Desktop.Stop", (sessionID: string) => [sessionID]),
 } as const;

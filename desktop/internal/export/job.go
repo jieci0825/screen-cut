@@ -129,7 +129,7 @@ func (m *Manager) run(ctx context.Context, original *project.Original, plan time
 	close(m.done)
 }
 
-// encode 核对原片身份、运行编码器并复查视频轨，时长误差至多一帧。
+// encode 核对原片身份、运行编码器并复查音视频轨，视频时长误差至多一帧。
 func (m *Manager) encode(ctx context.Context, original *project.Original, plan timeline.OutputPlan, temp string) error {
 	// 编码期间持有原片引用，并在提交前再次确认路径指向的文件未变。
 	file, err := original.Open()
@@ -138,7 +138,7 @@ func (m *Manager) encode(ctx context.Context, original *project.Original, plan t
 	}
 	defer file.Close()
 	bitrate := max(800_000, original.Width*original.Height*2)
-	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, bitrate, func(percent int) {
+	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, bitrate, original.HasAudio, func(percent int) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if percent > m.view.Percent {
@@ -158,6 +158,9 @@ func (m *Manager) encode(ctx context.Context, original *project.Original, plan t
 	if media.Width != original.Width || media.Height != original.Height || media.DurationUs <= 0 ||
 		media.DurationUs < plan.DurationUs-33_334 || media.DurationUs > plan.DurationUs+33_334 {
 		return fmt.Errorf("导出视频尺寸或时长异常，预期 %d 微秒，实际 %d 微秒", plan.DurationUs, media.DurationUs)
+	}
+	if original.HasAudio && !media.HasAudio {
+		return errors.New("导出文件缺少原片音轨")
 	}
 	confirmed, err := original.Open()
 	if err != nil {

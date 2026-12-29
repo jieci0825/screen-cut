@@ -68,6 +68,7 @@ impl Engine for WindowsRecorder {
         *self.targets.lock().unwrap() = targets;
         Ok(Catalog {
             granted: true,
+            supports_audio: false,
             windows,
         })
     }

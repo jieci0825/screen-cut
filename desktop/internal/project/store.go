@@ -24,6 +24,7 @@ type Original struct {
 	DurationUs int64  `json:"durationUs"`
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
+	HasAudio   bool   `json:"hasAudio"`
 	Bytes      int64  `json:"bytes"`
 	Modified   string `json:"modified"`
 	identity   os.FileInfo
@@ -34,6 +35,7 @@ type Media struct {
 	DurationUs int64
 	Width      int
 	Height     int
+	HasAudio   bool
 }
 
 // Pending 同时记录两个路径，文件移动后仍可按原记录找到原片。
@@ -122,6 +124,7 @@ func (p *Pending) Commit(media Media) (*Original, error) {
 		DurationUs: media.DurationUs,
 		Width:      media.Width,
 		Height:     media.Height,
+		HasAudio:   media.HasAudio,
 		Bytes:      info.Size(),
 		Modified:   info.ModTime().UTC().Format(time.RFC3339Nano),
 		identity:   info,

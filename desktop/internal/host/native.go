@@ -13,12 +13,14 @@ type engine struct {
 }
 
 // Start 将宿主校验过的引用和本次临时文件交给平台。
-func (e engine) Start(sessionID, sourceID, path string) error {
+func (e engine) Start(sessionID, path string, options recording.StartOptions) error {
 	// 页面销毁只结束页面请求，后台录制由会话控制。
 	return e.native.Start(context.Background(), capture.Request{
-		SessionID: sessionID,
-		SourceID:  sourceID,
-		Path:      path,
+		SessionID:   sessionID,
+		SourceID:    options.SourceID,
+		Path:        path,
+		SystemAudio: options.SystemAudio,
+		Microphone:  options.Microphone,
 	})
 }
 

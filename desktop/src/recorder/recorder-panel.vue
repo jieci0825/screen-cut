@@ -1,11 +1,24 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
-import { AppWindow, Check, Circle, Film, RefreshCw, Search, ShieldCheck, Square, VolumeOff } from 'lucide-vue-next'
+import {
+    AppWindow,
+    Check,
+    Circle,
+    Film,
+    Mic,
+    MicOff,
+    RefreshCw,
+    Search,
+    ShieldCheck,
+    Square,
+    Volume2,
+    VolumeOff,
+} from 'lucide-vue-next'
 
 import { desktopApi } from '../bridge'
 import { errorMessage, formatSize, formatTime } from '../format'
 
-import type { Catalog, RecordingSnapshot } from '../bridge'
+import type { Catalog, RecordingSnapshot, StartOptions } from '../bridge'
 
 const props = defineProps<{
     view: RecordingSnapshot
@@ -13,7 +26,7 @@ const props = defineProps<{
     issue: string
 }>()
 const emit = defineEmits<{
-    start: [sourceId: string]
+    start: [options: StartOptions]
     stop: []
     edit: []
 }>()
@@ -24,6 +37,8 @@ const loading = ref(false)
 const sourceId = ref('')
 const query = ref('')
 const sourceError = ref('')
+const isSystemAudioEnabled = ref(props.view.sessionId ? props.view.options.systemAudio : true)
+const isMicrophoneEnabled = ref(props.view.sessionId ? props.view.options.microphone : true)
 
 const active = computed(() => props.view.state !== 'idle')
 const status = computed(() => {
@@ -37,6 +52,24 @@ const sources = computed(() => {
 })
 const selected = computed(() => sources.value.find((item) => item.id === sourceId.value))
 const problem = computed(() => sourceError.value || props.issue || props.view.message || props.view.warning)
+const audioSummary = computed(() => {
+    // 重载后以宿主已经确认的录制选项为准。
+    const { systemAudio, microphone } = props.view.options
+    if (systemAudio && microphone) return '系统声音 + 麦克风'
+    if (systemAudio) return '系统声音'
+    return microphone ? '麦克风' : '仅画面'
+})
+
+/** 只提交当前平台可以采集的声音来源。 */
+function startRecording() {
+    // 两项都关时允许继续录制纯画面。
+    const supportsAudio = catalog.value?.supportsAudio === true
+    emit('start', {
+        sourceId: sourceId.value,
+        systemAudio: supportsAudio && isSystemAudioEnabled.value,
+        microphone: supportsAudio && isMicrophoneEnabled.value,
+    })
+}
 
 /** 更新窗口列表，每次枚举后都要求用户重新选择有效引用。 */
 async function refresh(requestAccess = false) {
@@ -78,8 +111,9 @@ onMounted(() => refresh())
             v-else
             class="row muted"
         >
-            <VolumeOff />
-            仅画面 · MP4 · 30 fps 上限
+            <template v-if="active">{{ audioSummary }} · </template>
+            <template v-else-if="catalog && !catalog.supportsAudio">仅画面 · </template>
+            MP4 · 30 fps 上限
         </span>
     </header>
 
@@ -172,6 +206,39 @@ onMounted(() => refresh())
                 </button>
             </div>
         </section>
+        <div
+            v-if="catalog?.granted && catalog.supportsAudio"
+            class="row audio"
+        >
+            <button
+                role="switch"
+                aria-label="系统声音"
+                :aria-checked="isSystemAudioEnabled"
+                :disabled="loading || pending"
+                class="button"
+                @click="isSystemAudioEnabled = !isSystemAudioEnabled"
+            >
+                <Volume2 v-if="isSystemAudioEnabled" />
+                <VolumeOff v-else />
+                系统声音 · {{ isSystemAudioEnabled ? '开' : '关' }}
+            </button>
+            <button
+                role="switch"
+                aria-label="麦克风"
+                :aria-checked="isMicrophoneEnabled"
+                :disabled="loading || pending"
+                class="button"
+                @click="isMicrophoneEnabled = !isMicrophoneEnabled"
+            >
+                <Mic v-if="isMicrophoneEnabled" />
+                <MicOff v-else />
+                麦克风 · {{ isMicrophoneEnabled ? '开' : '关' }}
+            </button>
+            <small v-if="isSystemAudioEnabled">
+                会录入其他应用的声音。{{ isMicrophoneEnabled ? '建议戴耳机，减少回声。' : '' }}
+            </small>
+            <small v-else>{{ isMicrophoneEnabled ? '只录制默认麦克风的声音。' : '仅录制画面。' }}</small>
+        </div>
         <footer class="between">
             <div class="summary">
                 <strong class="truncate">{{ selected?.name || '请选择一个窗口' }}</strong>
@@ -180,7 +247,7 @@ onMounted(() => refresh())
             <button
                 :disabled="!selected || loading || pending"
                 class="button record"
-                @click="emit('start', sourceId)"
+                @click="startRecording"
             >
                 <Circle fill="currentColor" />
                 开始录制
@@ -254,9 +321,14 @@ input {
     color: var(--accent);
 }
 
-.window[aria-pressed='true'] {
+.window[aria-pressed='true'],
+.audio button[aria-checked='true'] {
     background: var(--tint);
     color: var(--accent);
+}
+
+.audio button[aria-checked='true'] {
+    border-color: var(--accent);
 }
 
 .summary {

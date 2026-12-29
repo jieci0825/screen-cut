@@ -18,7 +18,7 @@ import (
 const frameRate = 30
 
 // Encode 从片头解码以包含覆盖选区起点的静止帧，按目标帧率重建显示区间。
-func Encode(ctx context.Context, binary, input, output string, plan timeline.OutputPlan, bitrate int, progress func(int)) error {
+func Encode(ctx context.Context, binary, input, output string, plan timeline.OutputPlan, bitrate int, hasAudio bool, progress func(int)) error {
 	// 当前只导出一段，拒绝静默忽略其他片段。
 	if len(plan.Segments) != 1 || plan.DurationUs <= 0 {
 		return errors.New("需要一个有效的连续片段")
@@ -35,7 +35,12 @@ func Encode(ctx context.Context, binary, input, output string, plan timeline.Out
 	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-n",
 		"-progress", "pipe:1", "-nostats", "-i", input,
-		"-map", "0:v:0", "-an", "-vf", filter,
+		"-map", "0:v:0", "-vf", filter,
+	}
+	// 音画共用原片选区，音频保留采样精度，不按视频帧率取整。
+	if hasAudio {
+		audio := fmt.Sprintf("atrim=start=%dus:end=%dus,asetpts=PTS-STARTPTS", start, plan.Segments[0].EndUs)
+		args = append(args, "-map", "0:a:0", "-af", audio, "-c:a", "aac", "-b:a", "160k")
 	}
 	if runtime.GOOS == "windows" {
 		args = append(args, "-c:v", "h264_mf", "-pix_fmt", "nv12")

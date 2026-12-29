@@ -40,7 +40,7 @@ function newRecording() {
             :view="view"
             :pending="pending"
             :issue="issue"
-            @start="control('start', $event)"
+            @start="control"
             @stop="control('stop')"
             @edit="showOriginal = true"
         />

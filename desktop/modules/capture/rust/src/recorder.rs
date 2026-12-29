@@ -53,6 +53,7 @@ impl Progress {
             session_id: self.session_id.clone(),
             stats,
             interruption,
+            warning: String::new(),
         });
     }
 }

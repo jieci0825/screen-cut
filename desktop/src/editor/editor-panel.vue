@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowLeft, Download, FolderOpen, Pause, Play, Scissors, SquarePlay } from 'lucide-vue-next'
+import { ArrowLeft, Download, FolderOpen, Pause, Play, Scissors, SquarePlay, Volume2, VolumeOff } from 'lucide-vue-next'
 
 import { desktopApi } from '../bridge'
 import { errorMessage, formatSize, formatTime } from '../format'
@@ -28,6 +28,7 @@ const fullRange: ClipRange = {
 }
 
 const isTrimming = ref(false)
+const isMuted = ref(false)
 const selection = ref<ClipRange>(fullRange)
 const revealIssue = ref('')
 
@@ -100,9 +101,9 @@ function exportClip() {
             v-if="url"
             ref="video"
             :src="url"
+            :muted="isMuted"
             preload="auto"
             playsinline
-            muted
             @loadedmetadata="loaded"
             @timeupdate="sync"
             @seeked="sync"
@@ -130,6 +131,16 @@ function exportClip() {
                         v-else
                         fill="currentColor"
                     />
+                </button>
+                <button
+                    v-if="original.hasAudio"
+                    :aria-label="isMuted ? '取消预览静音' : '预览静音'"
+                    :title="isMuted ? '取消预览静音' : '预览静音'"
+                    class="transport"
+                    @click="isMuted = !isMuted"
+                >
+                    <VolumeOff v-if="isMuted" />
+                    <Volume2 v-else />
                 </button>
                 <strong>{{ formatTime(playheadUs, true) }}</strong>
                 <small>/ {{ formatTime(original.durationUs, true) }}</small>

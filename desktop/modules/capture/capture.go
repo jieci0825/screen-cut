@@ -27,8 +27,9 @@ type Engine interface {
 
 // Catalog 在未授权时返回空列表。
 type Catalog struct {
-	Granted bool     `json:"granted"`
-	Windows []Window `json:"windows"`
+	Granted       bool     `json:"granted"`
+	SupportsAudio bool     `json:"supportsAudio"`
+	Windows       []Window `json:"windows"`
 }
 
 // Window 的 ID 不包含系统句柄。
@@ -40,15 +41,18 @@ type Window struct {
 }
 
 type Request struct {
-	SessionID string
-	SourceID  string
-	Path      string
+	SessionID   string
+	SourceID    string
+	Path        string
+	SystemAudio bool
+	Microphone  bool
 }
 
 type Update struct {
 	SessionID    string
 	Stats        Stats
 	Interruption string
+	Warning      string
 }
 
 // Stats 只计入成功写入的采集帧，静止时补的尾帧不计入更新率。
@@ -63,4 +67,5 @@ type Media struct {
 	DurationUs int64
 	Width      int
 	Height     int
+	HasAudio   bool
 }

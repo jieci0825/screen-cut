@@ -12,9 +12,16 @@ import (
 
 // Engine 只向当前会话的临时文件写入，返回后由宿主提交。
 type Engine interface {
-	Start(sessionID, sourceID, path string) error
+	Start(sessionID, path string, options StartOptions) error
 	Stop(sessionID string) (Stats, error)
 	Inspect(path string) (project.Media, error)
+}
+
+// StartOptions 在开始时固定窗口和两路声音，整个会话共用这份选择。
+type StartOptions struct {
+	SourceID    string `json:"sourceId"`
+	SystemAudio bool   `json:"systemAudio"`
+	Microphone  bool   `json:"microphone"`
 }
 
 type Stats struct {
@@ -37,6 +44,7 @@ type Snapshot struct {
 	State     string            `json:"state"`
 	SessionID string            `json:"sessionId"`
 	Source    string            `json:"source"`
+	Options   StartOptions      `json:"options"`
 	StartupUs int64             `json:"startupUs"`
 	ElapsedUs int64             `json:"elapsedUs"`
 	Bytes     int64             `json:"bytes"`
@@ -103,9 +111,9 @@ func (c *Controller) Snapshot() Snapshot {
 }
 
 // Start 在发起系统调用之前占用录制会话。
-func (c *Controller) Start(sourceID, name string) (Snapshot, error) {
+func (c *Controller) Start(options StartOptions, name string) (Snapshot, error) {
 	// 窗口引用必须来自宿主刚刚读取的列表。
-	if sourceID == "" || name == "" {
+	if options.SourceID == "" || name == "" {
 		return Snapshot{}, errors.New("请刷新并选择窗口")
 	}
 	result := make(chan Snapshot, 1)
@@ -128,11 +136,12 @@ func (c *Controller) Start(sourceID, name string) (Snapshot, error) {
 			State:     Starting,
 			SessionID: s.id,
 			Source:    name,
+			Options:   options,
 			Original:  c.view.Original,
 		}
 		c.publish()
 		result <- c.view
-		go c.record(s, sourceID)
+		go c.record(s, options)
 	}
 	view := <-result
 	if view.SessionID == "" {
@@ -142,7 +151,7 @@ func (c *Controller) Start(sourceID, name string) (Snapshot, error) {
 }
 
 // Update 接受原生端的首帧、进度和来源中断通知。
-func (c *Controller) Update(id string, stats Stats, interruption string) {
+func (c *Controller) Update(id string, stats Stats, interruption, warning string) {
 	// 启动成功以第一帧写入为准，已进入收尾时只允许补充警告。
 	c.queue <- func() {
 		if c.current == nil || c.current.id != id || c.view.State == Idle {
@@ -158,6 +167,9 @@ func (c *Controller) Update(id string, stats Stats, interruption string) {
 		if interruption != "" {
 			c.view.Warning = interruption
 			c.requestStop()
+		} else if warning != "" && c.view.Warning == "" {
+			// 音源中断时保留其他音源和画面，警告随原片显示。
+			c.view.Warning = warning
 		}
 		c.publish()
 	}
@@ -207,7 +219,7 @@ func (c *Controller) Stop(id string) error {
 }
 
 // record 按分配、启动、排空、检查和提交的顺序管理一次原生录制。
-func (c *Controller) record(s *session, sourceID string) {
+func (c *Controller) record(s *session, options StartOptions) {
 	// 每条退出路径都由同一个命令释放会话，失败时只清理空文件。
 	var stats Stats
 	var original *project.Original
@@ -245,7 +257,7 @@ func (c *Controller) record(s *session, sourceID string) {
 	default:
 	}
 	code = "start"
-	if err = c.engine.Start(s.id, sourceID, pending.Temp); err != nil {
+	if err = c.engine.Start(s.id, pending.Temp, options); err != nil {
 		return
 	}
 
@@ -259,6 +271,11 @@ func (c *Controller) record(s *session, sourceID string) {
 	code = "invalid_media"
 	media, err := c.engine.Inspect(pending.Temp)
 	if err != nil {
+		return
+	}
+	// 开启声音后如果封装丢失音轨，保留临时文件并明确提示。
+	if (options.SystemAudio || options.Microphone) && !media.HasAudio {
+		err = errors.New("录屏缺少预期的音轨，请检查录音设备和权限")
 		return
 	}
 	code = "commit"
