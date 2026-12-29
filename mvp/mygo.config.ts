@@ -1,0 +1,17 @@
+import { defineConfig } from 'mygo-cli'
+
+export default defineConfig({
+    name: 'Screen Cut',
+    identifier: 'app.screencut.mvp',
+    version: '0.1.0',
+    devUrl: 'http://localhost:5173',
+    devCommand: 'bun run dev:web',
+    buildCommand: 'bun run build:web',
+    frontendDist: 'dist',
+    bindings: 'src/mygo.ts',
+    out: 'build',
+    macos: {
+        minimumSystemVersion: '14.4',
+        signingIdentity: '-',
+    },
+})
