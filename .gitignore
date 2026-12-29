@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 .pnpm-store
 dist
+docs
+mvp
 dist-ssr
 *.local
 package-lock.json
@@ -29,5 +31,3 @@ package-lock.json
 *.njsproj
 *.sln
 *.sw?
-docs
-mvp
