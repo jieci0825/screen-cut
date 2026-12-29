@@ -1,46 +1,163 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Film, FolderOpen, Scissors } from 'lucide-vue-next'
+import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import {
+    AppWindow,
+    Bell,
+    CalendarDays,
+    CircleCheck,
+    CirclePause,
+    CircleStop,
+    FileOutput,
+    Film,
+    Folder,
+    Frame,
+    Gauge,
+    HardDrive,
+    Image,
+    Keyboard,
+    LetterText,
+    Monitor,
+    MousePointer2,
+    MousePointerClick,
+    PanelBottom,
+    Scissors,
+    Settings,
+    Timer,
+    Video,
+    Volume2,
+} from 'lucide-vue-next'
 
 import { desktopApi } from './bridge'
 import { errorMessage, formatTime } from './format'
+import FilenameRule from './preferences/filename-rule.vue'
+import InputPreview from './preferences/input-preview.vue'
+import SaveLocation from './preferences/save-location.vue'
+import SettingRow from './preferences/setting-row.vue'
+import ShortcutField from './preferences/shortcut-field.vue'
 
 import type { PreferenceView, RecordingSnapshot } from './bridge'
 
-defineProps<{
+const props = defineProps<{
     view: RecordingSnapshot
 }>()
 
+const SECTIONS = [
+    {
+        id: 'general',
+        title: '通用',
+        icon: Settings,
+    },
+    {
+        id: 'recording',
+        title: '录制偏好',
+        icon: Video,
+    },
+    {
+        id: 'input',
+        title: '鼠标与按键',
+        icon: MousePointer2,
+    },
+    {
+        id: 'completion',
+        title: '录制完成后',
+        icon: CircleCheck,
+    },
+    {
+        id: 'files',
+        title: '文件管理',
+        icon: Folder,
+    },
+] as const
+const SHORTCUTS = [
+    {
+        label: '唤起录制面板',
+        icon: AppWindow,
+    },
+    {
+        label: '暂停 / 继续录制',
+        icon: CirclePause,
+    },
+    {
+        label: '停止录制',
+        icon: CircleStop,
+    },
+]
+const SAVE_ONLY = '仅保存原片'
+const OPEN_EDITOR = '打开剪辑窗口'
+
+const active = shallowRef<(typeof SECTIONS)[number]>(SECTIONS[0])
 const settings = ref<PreferenceView>()
 const pending = ref(false)
 const issue = ref('')
+const afterRecording = ref(SAVE_ONLY)
+
+// 新增选项只在偏好设置窗口内预览，切换分类时保留本次调整。
+const preview = reactive({
+    playSound: true,
+    mode: '全屏',
+    rememberRegion: false,
+    countdown: '关闭',
+    quality: '均衡',
+    frameRate: '30 FPS',
+    notify: true,
+    groupByDate: false,
+    askForExportLocation: true,
+    warnLowSpace: true,
+})
+const effects = reactive({
+    clickEffect: '无',
+    pointerSize: '100%',
+    keyPosition: '左下角',
+    keyContent: '全部按键',
+    keyDuration: '1 秒',
+    keySize: '中',
+})
+const completionHint = computed(() => {
+    // 新动作尚未生效，明确提示下一次录制实际采用的操作。
+    if (afterRecording.value === SAVE_ONLY || afterRecording.value === OPEN_EDITOR) {
+        return '所有操作都会保留原始录屏。'
+    }
+    return settings.value?.autoOpenEditor ? '仅供预览，录制后仍会打开剪辑窗口。' : '仅供预览，录制后仍只保存原片。'
+})
+const originalName = computed(() => props.view.original?.path.split(/[\\/]/).pop() || '暂无录屏')
+const originalInfo = computed(() => {
+    // 只展示本次启动后最近保存的原片信息。
+    const original = props.view.original
+    if (!original) return '本次启动后还没有保存录屏。'
+    return `${original.width} × ${original.height} · ${formatTime(original.durationUs)}`
+})
 
 /** 从宿主读取真实偏好，设置窗口本身不请求录屏权限。 */
 async function loadPreferences() {
-    // 在偏好返回前不允许修改，防止用默认值覆盖旧设置。
+    // 沿用原来的自动剪辑偏好，避免打开设置时重置用户选择。
     issue.value = ''
     try {
         settings.value = await desktopApi.preferences()
+        afterRecording.value = settings.value.autoOpenEditor ? OPEN_EDITOR : SAVE_ONLY
     } catch (error) {
         issue.value = errorMessage(error)
     }
 }
 
-/** 每次点击只执行一个操作，设置保存成功后再切换开关。 */
-async function perform(action: 'toggle' | 'directory' | 'edit') {
-    // 目录和可剪辑的原片都由宿主解析，页面不传文件路径。
+/** 操作成功后再更新界面，避免写入失败时显示错误的偏好。 */
+async function perform(action: 'completion' | 'directory' | 'edit', value?: string | boolean) {
+    // 目录、原片和偏好仍由宿主管理，等待上一次操作完成再提交。
     if (!settings.value || pending.value) return
-    pending.value = true
     issue.value = ''
+    pending.value = true
     try {
-        if (action === 'toggle') {
-            const next = !settings.value.autoOpenEditor
-            await desktopApi.setAutoOpenEditor(next)
-            settings.value.autoOpenEditor = next
-        } else if (action === 'directory') {
+        if (action === 'directory') {
             await desktopApi.openDirectory()
-        } else {
+        } else if (action === 'edit') {
             await desktopApi.openEditor()
+        } else if (typeof value === 'string') {
+            // 只有原有的两项操作可以更改自动剪辑开关。
+            if (value === SAVE_ONLY || value === OPEN_EDITOR) {
+                const next = value === OPEN_EDITOR
+                if (settings.value.autoOpenEditor !== next) await desktopApi.setAutoOpenEditor(next)
+                settings.value.autoOpenEditor = next
+            }
+            afterRecording.value = value
         }
     } catch (error) {
         issue.value = errorMessage(error)
@@ -53,172 +170,359 @@ onMounted(loadPreferences)
 </script>
 
 <template>
-    <template v-if="settings">
-        <section>
-            <h2>录制完成后</h2>
-            <div class="group">
-                <div class="setting">
-                    <Scissors />
-                    <div>
-                        <strong>自动打开剪辑窗口</strong>
-                        <small>关闭时仅保存原片，不弹出窗口。</small>
-                    </div>
-                    <button
-                        role="switch"
-                        aria-label="录制完成后自动打开剪辑窗口"
-                        :aria-checked="settings.autoOpenEditor"
-                        :disabled="pending"
-                        class="toggle"
-                        @click="perform('toggle')"
-                    ></button>
-                </div>
+    <main
+        v-if="settings"
+        class="preferences"
+    >
+        <aside>
+            <div class="brand">
+                <img
+                    src="../resources/icon.png"
+                    alt=""
+                />
+                Screen Cut
             </div>
-        </section>
+            <nav aria-label="偏好设置">
+                <button
+                    v-for="section in SECTIONS"
+                    :key="section.id"
+                    :aria-current="active.id === section.id ? 'page' : undefined"
+                    @click="active = section"
+                >
+                    <component :is="section.icon" />
+                    {{ section.title }}
+                </button>
+            </nav>
+        </aside>
 
-        <section>
-            <h2>录屏文件</h2>
-            <div class="group">
-                <div class="setting">
-                    <FolderOpen />
-                    <div>
-                        <strong>保存位置</strong>
-                        <small
-                            :title="settings.directory"
-                            class="truncate"
-                        >
-                            {{ settings.directory }}
-                        </small>
-                    </div>
-                    <button
+        <div class="content">
+            <h1>{{ active.title }}</h1>
+            <section v-show="active.id === 'general'">
+                <h2>全局快捷键</h2>
+                <div class="group">
+                    <SettingRow
+                        v-for="shortcut in SHORTCUTS"
+                        :key="shortcut.label"
+                        :icon="shortcut.icon"
+                        :label="shortcut.label"
+                    >
+                        <ShortcutField :label="shortcut.label" />
+                    </SettingRow>
+                </div>
+                <p class="help">点按右侧输入框录入快捷键，按 Esc 取消，按退格键清除。</p>
+
+                <h2>声音</h2>
+                <div class="group">
+                    <SettingRow
+                        v-model="preview.playSound"
+                        :icon="Volume2"
+                        label="录制提示音"
+                        hint="开始和停止录制时播放提示音。"
+                    />
+                </div>
+            </section>
+
+            <section v-show="active.id === 'recording'">
+                <h2>开始录制</h2>
+                <div class="group">
+                    <SettingRow
+                        v-model="preview.mode"
+                        :icon="Monitor"
+                        label="默认录制方式"
+                        hint="打开录制面板时预选的录制方式。"
+                        :options="['全屏', '选区', '窗口', '沿用上次']"
+                    />
+                    <SettingRow
+                        v-model="preview.rememberRegion"
+                        :icon="Frame"
+                        label="记住上次录制区域"
+                        hint="下次录制选区时，恢复上次的位置和尺寸。"
+                    />
+                    <SettingRow
+                        v-model="preview.countdown"
+                        :icon="Timer"
+                        label="录制倒计时"
+                        hint="开始前预留准备时间。"
+                        :options="['关闭', '3 秒', '5 秒', '10 秒']"
+                        segmented
+                    />
+                </div>
+
+                <h2>视频</h2>
+                <div class="group">
+                    <SettingRow
+                        v-model="preview.quality"
+                        :icon="Image"
+                        label="录制画质"
+                        hint="画质越高，文件通常越大。"
+                        :options="['节省空间', '均衡', '高清']"
+                        segmented
+                    />
+                    <SettingRow
+                        v-model="preview.frameRate"
+                        :icon="Gauge"
+                        label="录制帧率"
+                        hint="设置每秒录制的最大帧数。"
+                        :options="['30 FPS', '60 FPS']"
+                        segmented
+                    />
+                </div>
+            </section>
+
+            <section v-show="active.id === 'input'">
+                <InputPreview v-bind="effects" />
+                <h2>鼠标</h2>
+                <div class="group">
+                    <SettingRow
+                        v-model="effects.clickEffect"
+                        :icon="MousePointerClick"
+                        label="鼠标点击效果"
+                        :options="['无', '扩散波纹', '圆形高亮']"
+                        segmented
+                    />
+                    <SettingRow
+                        v-model="effects.pointerSize"
+                        :icon="MousePointer2"
+                        label="鼠标指针大小"
+                        :options="['100%', '150%', '200%']"
+                        segmented
+                    />
+                </div>
+
+                <h2>按键</h2>
+                <div class="group">
+                    <SettingRow
+                        v-model="effects.keyPosition"
+                        :icon="PanelBottom"
+                        label="按键显示位置"
+                        :options="['左下角', '底部居中', '右下角']"
+                        segmented
+                    />
+                    <SettingRow
+                        v-model="effects.keyContent"
+                        :icon="Keyboard"
+                        label="按键显示内容"
+                        :options="['全部按键', '仅组合键']"
+                        segmented
+                    />
+                    <SettingRow
+                        v-model="effects.keyDuration"
+                        :icon="Timer"
+                        label="按键停留时间"
+                        :options="['0.5 秒', '1 秒', '2 秒']"
+                        segmented
+                    />
+                    <SettingRow
+                        v-model="effects.keySize"
+                        :icon="LetterText"
+                        label="按键显示大小"
+                        :options="['小', '中', '大']"
+                        segmented
+                    />
+                </div>
+            </section>
+
+            <section v-show="active.id === 'completion'">
+                <h2>保存与通知</h2>
+                <div class="group">
+                    <SettingRow
+                        :model-value="afterRecording"
+                        :icon="Scissors"
+                        label="完成后的操作"
+                        :hint="completionHint"
+                        :options="[SAVE_ONLY, OPEN_EDITOR, '在文件夹中显示', '复制视频到剪贴板']"
                         :disabled="pending"
-                        class="button"
-                        @click="perform('directory')"
-                    >
-                        打开文件夹
-                    </button>
+                        @update:model-value="perform('completion', $event)"
+                    />
+                    <SettingRow
+                        v-model="preview.notify"
+                        :icon="Bell"
+                        label="录制完成通知"
+                        hint="成功保存录屏后发送系统通知。"
+                    />
                 </div>
-                <div class="setting">
-                    <Film />
-                    <div>
-                        <strong>上次录屏</strong>
-                        <small v-if="view.original">
-                            {{ view.original.width }} × {{ view.original.height }} · {{ formatTime(view.original.durationUs) }}
-                        </small>
-                        <small v-else>本次启动后还没有保存录屏</small>
-                    </div>
-                    <button
-                        :disabled="pending || !view.original || view.state !== 'idle'"
-                        class="button"
-                        @click="perform('edit')"
+
+                <h2>上次录屏</h2>
+                <div class="group">
+                    <SettingRow
+                        :icon="Film"
+                        :label="originalName"
+                        :hint="originalInfo"
                     >
-                        剪辑上次录屏
-                    </button>
+                        <button
+                            :disabled="pending || !view.original || view.state !== 'idle'"
+                            class="button"
+                            @click="perform('edit')"
+                        >
+                            剪辑上次录屏
+                        </button>
+                    </SettingRow>
                 </div>
-            </div>
-        </section>
-    </template>
-    <div
-        v-else
-        class="empty"
-    >
-        <button
-            v-if="issue"
-            class="button"
-            @click="loadPreferences"
-        >
-            重新读取
-        </button>
-        <span v-else>正在读取偏好设置…</span>
-    </div>
-    <p
-        v-if="issue"
-        class="notice"
-        role="alert"
-    >
-        {{ issue }}
-    </p>
+            </section>
+
+            <section v-show="active.id === 'files'">
+                <h2>保存与导出</h2>
+                <div class="group">
+                    <SaveLocation
+                        :directory="settings.directory"
+                        :pending="pending"
+                        @open="perform('directory')"
+                    />
+                    <SettingRow
+                        v-model="preview.groupByDate"
+                        :icon="CalendarDays"
+                        label="按日期自动创建文件夹"
+                    />
+                    <SettingRow
+                        v-model="preview.askForExportLocation"
+                        :icon="FileOutput"
+                        label="导出时询问保存位置"
+                        hint="关闭后，导出的视频将保存到上方设置的录屏目录。"
+                    />
+                    <SettingRow
+                        v-model="preview.warnLowSpace"
+                        :icon="HardDrive"
+                        label="磁盘空间不足提醒"
+                    />
+                </div>
+
+                <h2>文件命名规则</h2>
+                <div class="group">
+                    <FilenameRule />
+                </div>
+            </section>
+            <p
+                v-if="issue"
+                class="notice"
+                role="alert"
+            >
+                {{ issue }}
+            </p>
+        </div>
+    </main>
+    <main v-else>
+        <div class="empty">
+            <p>{{ issue || '正在读取偏好设置…' }}</p>
+            <button
+                v-if="issue"
+                class="button"
+                @click="loadPreferences"
+            >
+                重新读取
+            </button>
+        </div>
+    </main>
 </template>
 
 <style scoped>
+main {
+    --radius-small: 2px;
+    --radius-base: 4px;
+    --radius-large: 6px;
+}
+
+.preferences {
+    display: grid;
+    grid-template-columns: 184px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    padding: 0;
+    gap: 0;
+}
+
+aside,
+.content {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+}
+
+aside {
+    background: light-dark(#edf0f5, #20232a);
+    border-right: 1px solid var(--border);
+    padding: 18px 12px;
+}
+
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-left: 6px;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.3px;
+}
+
+.brand img {
+    width: 40px;
+    height: 40px;
+}
+
+nav {
+    display: grid;
+    gap: 4px;
+    margin-top: 20px;
+}
+
+nav button {
+    justify-content: flex-start;
+    gap: 11px;
+    height: 38px;
+    padding-inline: 12px;
+    font-weight: 500;
+}
+
+nav button svg {
+    color: var(--muted);
+}
+
+nav button[aria-current] {
+    color: white;
+    background: #2368dc;
+}
+
+nav button[aria-current] svg {
+    color: inherit;
+}
+
+h1 {
+    padding: 22px 26px 18px;
+}
+
+section {
+    overflow-y: auto;
+    padding: 0 26px 22px;
+}
+
 h2 {
-    margin-bottom: 6px;
+    margin-bottom: 7px;
     font-size: 13px;
     font-weight: 600;
 }
 
+h2:not(:first-child) {
+    margin-top: 18px;
+}
+
 .group {
+    padding-inline: 15px;
     border: 1px solid var(--border);
     border-radius: var(--radius-large);
     background: var(--surface);
-    padding-inline: 14px;
 }
 
-.setting {
-    display: grid;
-    grid-template-columns: 20px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 10px;
-    min-height: 64px;
-}
-
-.setting + .setting {
-    border-top: 1px solid var(--border);
-}
-
-.setting svg {
-    color: var(--accent);
-}
-
-strong,
-small {
-    display: block;
-}
-
-strong {
-    font-weight: 550;
-}
-
-small {
+.help {
+    margin-top: 8px;
     font-size: 12px;
+    color: var(--muted);
 }
 
 .button {
-    min-height: 28px;
-    min-width: 104px;
+    min-height: 29px;
     font-size: 13px;
-    padding-inline: 10px;
 }
 
-.toggle {
-    width: 38px;
-    height: 22px;
-    padding: 2px;
-    border-radius: var(--radius-large);
-    justify-content: start;
-    background: var(--muted);
-}
-
-.toggle:enabled:hover {
-    background: var(--muted);
-    filter: brightness(1.12);
-}
-
-.toggle[aria-checked='true'],
-.toggle[aria-checked='true']:enabled:hover {
-    background: #2373eb;
-}
-
-.toggle::after {
-    content: '';
-    width: 18px;
-    height: 18px;
-    background: white;
-    border-radius: var(--radius-base);
-    box-shadow: 0 1px 3px rgb(0 0 0 / 20%);
-    transition: transform 150ms;
-}
-
-.toggle[aria-checked='true']::after {
-    transform: translateX(16px);
+.notice {
+    margin: 0 26px 18px;
 }
 </style>

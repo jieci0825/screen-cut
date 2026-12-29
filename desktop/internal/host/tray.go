@@ -196,8 +196,8 @@ func (d *Desktop) showPreferences() {
 	showWindow(&d.preferences, mygo.WindowOptions{
 		Title:             "偏好设置",
 		URL:               "/?view=preferences",
-		Width:             510,
-		Height:            346,
+		Width:             800,
+		Height:            580,
 		UseContentSize:    true,
 		DisableResize:     true,
 		DisableMaximize:   true,

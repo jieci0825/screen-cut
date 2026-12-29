@@ -22,13 +22,13 @@ if (page === 'preferences') {
 </script>
 
 <template>
-    <main v-if="page === 'editor' || page === 'preferences'">
-        <PreferencesPanel
-            v-if="page === 'preferences' && view"
-            :view="view"
-        />
+    <PreferencesPanel
+        v-if="page === 'preferences' && view"
+        :view="view"
+    />
+    <main v-else-if="page === 'editor' || page === 'preferences'">
         <EditorPanel
-            v-else-if="page === 'editor' && view?.original"
+            v-if="page === 'editor' && view?.original"
             :key="view.original.projectId"
             :original="view.original"
             :view="view"
