@@ -1,9 +1,0 @@
-node_modules/
-/dist/
-/build/
-/.mygo/
-/.agents/
-/.claude/
-.build/
-.swiftpm/
-mygo_windows_*.syso
