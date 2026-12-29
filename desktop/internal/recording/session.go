@@ -1,0 +1,294 @@
+// Package recording 串行处理来自界面、原生采集和应用退出的录制命令。
+package recording
+
+import (
+	"crypto/rand"
+	"errors"
+	"os"
+	"time"
+
+	"screen-cut/internal/project"
+)
+
+// Engine 只向当前会话的临时文件写入，返回后由宿主提交。
+type Engine interface {
+	Start(sessionID, sourceID, path string) error
+	Stop(sessionID string) (Stats, error)
+	Inspect(path string) (project.Media, error)
+}
+
+type Stats struct {
+	ElapsedUs int64
+	Frames    int
+	Dropped   int
+	MaxGapUs  int64
+}
+
+const (
+	Idle      = "idle"
+	Starting  = "starting"
+	Recording = "recording"
+	Finishing = "finishing"
+)
+
+// Snapshot 始终将当前进度和最后一份可读原片分开。
+type Snapshot struct {
+	Sequence  int64             `json:"sequence"`
+	State     string            `json:"state"`
+	SessionID string            `json:"sessionId"`
+	Source    string            `json:"source"`
+	StartupUs int64             `json:"startupUs"`
+	ElapsedUs int64             `json:"elapsedUs"`
+	Bytes     int64             `json:"bytes"`
+	Frames    int               `json:"frames"`
+	Dropped   int               `json:"dropped"`
+	MaxGapUs  int64             `json:"maxGapUs"`
+	Warning   string            `json:"warning"`
+	ErrorCode string            `json:"errorCode"`
+	Message   string            `json:"message"`
+	Original  *project.Original `json:"original"`
+}
+
+type session struct {
+	id      string
+	started time.Time
+	stop    chan struct{}
+	done    chan struct{}
+	err     error
+}
+
+type Controller struct {
+	engine  Engine
+	store   project.Store
+	emit    func(Snapshot)
+	queue   chan func()
+	current *session
+	view    Snapshot
+}
+
+// New 每个宿主只启动一个会话循环，系统调用由独立的录制任务执行。
+func New(engine Engine, store project.Store, emit func(Snapshot)) *Controller {
+	// 首次读取也携带有效序号，页面重载时仍使用同一序列。
+	c := &Controller{
+		engine: engine,
+		store:  store,
+		emit:   emit,
+		queue:  make(chan func(), 32),
+		view: Snapshot{
+			Sequence: 1,
+			State:    Idle,
+		},
+	}
+	go func() {
+		for command := range c.queue {
+			command()
+		}
+	}()
+	return c
+}
+
+// publish 在串行循环内发布一份独立快照。
+func (c *Controller) publish() {
+	// 旧请求的响应和新事件可能在页面中乱序到达。
+	c.view.Sequence++
+	c.emit(c.view)
+}
+
+// Snapshot 返回先前所有命令生效后的状态。
+func (c *Controller) Snapshot() Snapshot {
+	// 只传出值和不可变的原片引用。
+	result := make(chan Snapshot, 1)
+	c.queue <- func() { result <- c.view }
+	return <-result
+}
+
+// Start 在发起系统调用之前占用录制会话。
+func (c *Controller) Start(sourceID, name string) (Snapshot, error) {
+	// 窗口引用必须来自宿主刚刚读取的列表。
+	if sourceID == "" || name == "" {
+		return Snapshot{}, errors.New("请刷新并选择窗口")
+	}
+	result := make(chan Snapshot, 1)
+	c.queue <- func() {
+		if c.view.State != Idle {
+			result <- Snapshot{}
+			return
+		}
+
+		// 启动失败也保留上一份已提交的原片。
+		s := &session{
+			id:      rand.Text(),
+			started: time.Now(),
+			stop:    make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		c.current = s
+		c.view = Snapshot{
+			Sequence:  c.view.Sequence,
+			State:     Starting,
+			SessionID: s.id,
+			Source:    name,
+			Original:  c.view.Original,
+		}
+		c.publish()
+		result <- c.view
+		go c.record(s, sourceID)
+	}
+	view := <-result
+	if view.SessionID == "" {
+		return Snapshot{}, errors.New("上一次录制尚未结束")
+	}
+	return view, nil
+}
+
+// Update 接受原生端的首帧、进度和来源中断通知。
+func (c *Controller) Update(id string, stats Stats, interruption string) {
+	// 启动成功以第一帧写入为准，已进入收尾时只允许补充警告。
+	c.queue <- func() {
+		if c.current == nil || c.current.id != id || c.view.State == Idle {
+			return
+		}
+		if c.view.State != Finishing && stats.Frames > 0 {
+			if c.view.State == Starting {
+				c.view.StartupUs = time.Since(c.current.started).Microseconds()
+				c.view.State = Recording
+			}
+			c.applyStats(stats)
+		}
+		if interruption != "" {
+			c.view.Warning = interruption
+			c.requestStop()
+		}
+		c.publish()
+	}
+}
+
+// applyStats 采用单调采集时钟，忽略延迟送达的旧进度。
+func (c *Controller) applyStats(stats Stats) {
+	// 封装后的实际时长将由媒体信息最终校准。
+	if stats.Frames >= c.view.Frames {
+		c.view.ElapsedUs = max(stats.ElapsedUs, c.view.ElapsedUs)
+		c.view.Frames = stats.Frames
+		c.view.Dropped = stats.Dropped
+		c.view.MaxGapUs = stats.MaxGapUs
+	}
+}
+
+// requestStop 保证每个会话只发送一次结束信号。
+func (c *Controller) requestStop() {
+	// 启动过程尚未返回时，录制任务会在启动后立即收尾。
+	if c.view.State == Starting || c.view.State == Recording {
+		c.view.State = Finishing
+		close(c.current.stop)
+	}
+}
+
+// Stop 让同一会话的所有调用者等待同一次写入和原片提交。
+func (c *Controller) Stop(id string) error {
+	// 等待文件封装时让出串行循环，仍能接收系统中断。
+	wait := make(chan *session, 1)
+	c.queue <- func() {
+		if c.current == nil || c.current.id != id {
+			wait <- nil
+			return
+		}
+		if c.view.State != Finishing && c.view.State != Idle {
+			c.requestStop()
+			c.publish()
+		}
+		wait <- c.current
+	}
+	s := <-wait
+	if s == nil {
+		return errors.New("录制会话已失效")
+	}
+	<-s.done
+	return s.err
+}
+
+// record 按分配、启动、排空、检查和提交的顺序管理一次原生录制。
+func (c *Controller) record(s *session, sourceID string) {
+	// 每条退出路径都由同一个命令释放会话，失败时只清理空文件。
+	var stats Stats
+	var original *project.Original
+	code := "storage"
+	pending, err := c.store.Reserve(s.id)
+	defer func() {
+		if err != nil && pending != nil {
+			err = pending.Abort(err)
+		}
+		c.queue <- func() {
+			c.applyStats(stats)
+			c.view.State = Idle
+			if err != nil {
+				c.view.ErrorCode = code
+				c.view.Message = err.Error()
+			} else if original != nil {
+				c.view.Original = original
+				c.view.ElapsedUs = original.DurationUs
+				c.view.Bytes = original.Bytes
+			}
+			s.err = err
+			c.publish()
+			close(s.done)
+		}
+	}()
+	if err != nil {
+		return
+	}
+
+	// 预留路径期间已经取消时无需打开系统采集。
+	select {
+	case <-s.stop:
+		pending.Abort(nil)
+		return
+	default:
+	}
+	code = "start"
+	if err = c.engine.Start(s.id, sourceID, pending.Temp); err != nil {
+		return
+	}
+
+	// 收尾始终在负责启动的任务中执行，不与原生初始化并发。
+	c.waitForStop(s, pending.Temp)
+	code = "finish"
+	stats, err = c.engine.Stop(s.id)
+	if err != nil {
+		return
+	}
+	code = "invalid_media"
+	media, err := c.engine.Inspect(pending.Temp)
+	if err != nil {
+		return
+	}
+	code = "commit"
+	original, err = pending.Commit(media)
+}
+
+// waitForStop 在录制任务中读取文件大小，并限制无首帧的等待时间。
+func (c *Controller) waitForStop(s *session, path string) {
+	// 不在原生帧回调、界面线程或状态循环中访问文件。
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+			info, err := os.Stat(path)
+			c.queue <- func() {
+				if c.current != s || c.view.State == Finishing {
+					return
+				}
+				if err == nil {
+					c.view.Bytes = info.Size()
+				}
+				if c.view.State == Starting && time.Since(s.started) >= 10*time.Second {
+					c.view.Warning = "等待首帧超时，请检查窗口是否最小化"
+					c.requestStop()
+				}
+				c.publish()
+			}
+		}
+	}
+}
