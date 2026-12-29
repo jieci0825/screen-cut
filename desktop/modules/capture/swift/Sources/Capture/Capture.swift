@@ -212,6 +212,7 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
         if request.mode == "window" {
             config.ignoreShadowsSingleWindow = true
             config.ignoreGlobalClipSingleWindow = true
+            config.scalesToFit = true
         }
         config.preservesAspectRatio = true
         return config
