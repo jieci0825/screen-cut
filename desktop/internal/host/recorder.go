@@ -254,8 +254,10 @@ func (d *Desktop) Start(ctx context.Context, options recording.StartOptions) err
 		return err
 	}
 
+	// 同时固定保存位置、命名规则和输入效果，倒计时期间的修改留到下次录制。
 	prefs := d.Preferences()
 	options.Files = prefs.Files
+	options.Effects = prefs.Effects
 	if options.Files.WarnLowSpace {
 		directory := options.Files.Directory(prefs.Directory, time.Now())
 		var ok bool
@@ -355,6 +357,10 @@ func (d *Desktop) beginRecording(options recording.StartOptions, directory strin
 		return errors.New("请等待当前任务结束")
 	}
 	d.recorder.Hide()
+	if !d.catalog.CanHideCursor {
+		// 旧系统无法去掉画面里的原指针，保持原大小以免出现双指针。
+		options.Effects.PointerSize = 100
+	}
 	if _, err = d.sessions.Start(options, name, directory); err != nil {
 		return err
 	}

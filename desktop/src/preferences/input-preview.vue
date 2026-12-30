@@ -2,22 +2,17 @@
 import { computed, ref, watch } from 'vue'
 import { MousePointer2, RotateCcw } from 'lucide-vue-next'
 
-const props = defineProps<{
-    clickEffect: string
-    pointerSize: string
-    keyPosition: string
-    keyContent: string
-    keyDuration: string
-    keySize: string
-}>()
+import type { InputEffects } from '../bridge'
+
+const props = defineProps<InputEffects>()
 
 const replay = ref(0)
 const modifier = window.mygo?.platform === 'darwin' ? '⌘' : 'Ctrl'
 const previewStyle = computed(() => ({
-    '--pointer-scale': parseFloat(props.pointerSize) / 100,
-    '--hold-time': parseFloat(props.keyDuration) + 's',
-    '--key-align': props.keyPosition === '左下角' ? 'start' : props.keyPosition === '右下角' ? 'end' : 'center',
-    '--key-size': props.keySize === '小' ? '12px' : props.keySize === '大' ? '18px' : '15px',
+    '--pointer-scale': props.pointerSize / 100,
+    '--hold-time': props.keyDurationMs + 'ms',
+    '--key-align': props.keyPosition === 'left' ? 'start' : props.keyPosition === 'right' ? 'end' : 'center',
+    '--key-size': (15 * props.keySize) / 100 + 'px',
 }))
 
 // 每次调整后恢复静态示例，只有点按预览才让按键按设定时间消失。
@@ -41,14 +36,14 @@ watch(props, () => {
             <span
                 class="pointer"
                 :class="{
-                    ripple: clickEffect === '扩散波纹',
-                    highlight: clickEffect === '圆形高亮',
+                    ripple: clickEffect === 'ripple',
+                    highlight: clickEffect === 'highlight',
                 }"
             >
                 <MousePointer2 fill="white" />
             </span>
             <kbd>
-                <span v-if="keyContent === '仅组合键'">{{ modifier }}</span>
+                <span v-if="keyContent === 'combinations'">{{ modifier }}</span>
                 C
             </kbd>
         </span>

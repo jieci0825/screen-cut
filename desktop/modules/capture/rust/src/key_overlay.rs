@@ -1,4 +1,6 @@
 //! 在编码线程为录制范围内的前台窗口绘制按键，不安装系统钩子。
+use crate::mygo::InputEffects;
+use crate::recorder::InputTarget;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Owned, Result};
@@ -11,12 +13,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_STYLE,
 };
 use windows_capture::window::Window;
-
-#[derive(Clone, Copy)]
-pub enum KeyTarget {
-    Window(Window, u32),
-    Area(RECT),
-}
 
 #[derive(Default)]
 pub struct KeyOverlay {
@@ -33,7 +29,7 @@ pub struct KeyOverlay {
 
 impl KeyOverlay {
     /// 只在用户开启按键显示、首帧已到达且目标位于前台时读取当前键位。
-    pub fn update(&mut self, target: KeyTarget, width: u32, height: u32) -> Result<()> {
+    pub fn update(&mut self, target: InputTarget, width: u32, height: u32, effects: &InputEffects) -> Result<()> {
         // 即使两个窗口都在录制范围内，组合键和连按次数也不能跨窗口累计。
         let Some(window) = active_window(target) else {
             self.clear();
@@ -51,13 +47,21 @@ impl KeyOverlay {
                 down.push(key);
             }
         }
-        for code in VK_BACK.0..=VK_OEM_CLEAR.0 {
-            if matches!(code, 16..=18 | 91..=92 | 160..=165 | 195..=218) {
-                continue;
+        // 仅组合键模式下，必须同时有修饰键（含 Shift）和普通键才显示。
+        let modifiers = down.len();
+        let combinations_only = effects.key_content == "combinations";
+        if !combinations_only || modifiers > 0 {
+            for code in VK_BACK.0..=VK_OEM_CLEAR.0 {
+                if matches!(code, 16..=18 | 91..=92 | 160..=165 | 195..=218) {
+                    continue;
+                }
+                if unsafe { GetAsyncKeyState(i32::from(code)) } < 0 {
+                    down.push(VIRTUAL_KEY(code));
+                }
             }
-            if unsafe { GetAsyncKeyState(i32::from(code)) } < 0 {
-                down.push(VIRTUAL_KEY(code));
-            }
+        }
+        if combinations_only && down.len() == modifiers {
+            down.clear();
         }
 
         // 相同组合连续敲击时合并计数，按住不重复绘制文字。
@@ -79,16 +83,17 @@ impl KeyOverlay {
                 if self.repeats > 1 {
                     labels.push(format!("×{}", self.repeats));
                 }
-                self.draw(labels, width, height)?;
+                self.draw(labels, width, height, effects)?;
                 self.opacity = 255;
                 self.dirty = true;
             }
             self.pressed = down;
         }
 
-        // 松开一秒后在 200 毫秒内淡出，底图由编码器保留。
+        // 松开后按偏好停留，再用 200 毫秒淡出。
         if let Some(released) = self.released {
-            let fade = now.duration_since(released).saturating_sub(Duration::from_secs(1));
+            let hold = Duration::from_millis(effects.key_duration_ms as u64);
+            let fade = now.duration_since(released).saturating_sub(hold);
             if fade >= Duration::from_millis(200) {
                 self.clear();
             } else {
@@ -112,13 +117,14 @@ impl KeyOverlay {
     }
 
     /// 将按键绘制成一条灰度蒙版，复用到下一次组合改变。
-    fn draw(&mut self, keys: Vec<String>, width: u32, height: u32) -> Result<()> {
+    fn draw(&mut self, keys: Vec<String>, width: u32, height: u32, effects: &InputEffects) -> Result<()> {
         // 按左右留白后的可用宽度缩放较长的组合键。
         let inset = width * 4 / 100;
         let available = width - 2 * inset;
         let mut words: Vec<Vec<u16>> = keys.iter().map(|key| key.encode_utf16().collect()).collect();
         let units: u32 = words.iter().map(|word| word.len() as u32 + 2).sum();
-        let size = (height * 3 / 100).clamp(14, 64).min(available / units).min(height / 8).max(1) as i32;
+        let preferred = (height * 3 / 100).clamp(14, 64) * effects.key_size as u32 / 100;
+        let size = preferred.min(available / units).min(height / 8).max(1) as i32;
         let gap = (size / 4).max(1);
         let cap = (size * 7 + 3) / 4;
         let info = BITMAPINFO {
@@ -159,12 +165,20 @@ impl KeyOverlay {
             SetTextColor(dc, COLORREF(0xffffff));
             SetBkMode(dc, TRANSPARENT);
 
-            // 固定在画面左下角，组合键和连按次数从左向右展开。
-            let mut x = inset as i32;
-            for word in &mut words {
+            // 先量取每个键帽的实际宽度，再以整组键帽（含连按次数）对齐。
+            let spans: Vec<_> = words.iter().map(|word| {
                 let mut text = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, word, &mut text);
-                let span = cap.max(text.cx + size);
+                cap.max(text.cx + size)
+            }).collect();
+            let total = spans.iter().sum::<i32>() + (spans.len() as i32 - 1) * gap;
+            let free = (width as i32 - total).max(0);
+            let mut x = match effects.key_position.as_str() {
+                "center" => free / 2,
+                "right" => (free - inset as i32).max(0),
+                _ => inset as i32,
+            };
+            for (word, span) in words.iter_mut().zip(spans) {
                 let mut bounds = RECT {
                     left: x,
                     top: 0,
@@ -204,7 +218,7 @@ impl KeyOverlay {
 }
 
 /// 返回本次录制允许显示按键的前台窗口，跳过系统密码编辑控件。
-fn active_window(target: KeyTarget) -> Option<Window> {
+fn active_window(target: InputTarget) -> Option<Window> {
     // 检查焦点和控件样式，不读取控件中的文本。
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -228,12 +242,12 @@ fn active_window(target: KeyTarget) -> Option<Window> {
         let window = Window::from_raw_hwnd(info.hwndActive.0);
         let pid = window.process_id().ok()?;
         match target {
-            KeyTarget::Window(selected, owner) => {
+            InputTarget::Window(selected, owner) => {
                 if window != selected || pid != owner {
                     return None;
                 }
             }
-            KeyTarget::Area(area) => {
+            InputTarget::Area(area) => {
                 if pid == std::process::id() || !window.is_valid() {
                     return None;
                 }

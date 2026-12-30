@@ -63,14 +63,15 @@ export function useCaptureOptions(catalog: Ref<Catalog | undefined>) {
             {
                 icon: MousePointer2,
                 label: '录制鼠标光标',
+                hint: '关闭后不录制鼠标指针和点击效果。',
                 checked: !options.value.hideCursor,
-                unavailable: catalog.value?.canHideCursor ? '' : '当前系统无法隐藏指针',
+                unavailable: catalog.value?.canHideCursor ? '' : '当前系统无法隐藏或放大指针',
                 toggle: () => (hideCursor.value = !hideCursor.value),
             },
             {
                 icon: Keyboard,
                 label: '显示按键',
-                hint: '按键会显示在录制视频的左下角，请避免输入密码等敏感信息。',
+                hint: '按键会按偏好设置显示在视频中，请避免输入密码等敏感信息。',
                 checked: options.value.showKeys,
                 toggle: () => (showKeys.value = !showKeys.value),
             },

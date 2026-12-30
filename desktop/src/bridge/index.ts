@@ -4,6 +4,7 @@ export type {
     Catalog,
     CompletionAction,
     FileSettings,
+    InputEffects,
     JobSnapshot,
     Original,
     PreferenceView,

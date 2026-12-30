@@ -37,6 +37,8 @@ type StartOptions struct {
 	SystemAudio bool     `json:"systemAudio"`
 	Microphone  bool     `json:"microphone"`
 	Settings    Settings `json:"settings"`
+	// 宿主在开录前固定效果和文件规则，页面提交的临时参数不能覆盖它们。
+	Effects InputEffects         `json:"-"`
 	Files   project.FileSettings `json:"-"`
 }
 

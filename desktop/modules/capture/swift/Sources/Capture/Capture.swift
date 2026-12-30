@@ -20,7 +20,12 @@ func isRecordableWindow(layer: Int, frame: CGRect) -> Bool {
     layer == 0 && frame.width >= 32 && frame.height >= 32
 }
 
-private extension Request {
+extension Request {
+    // 默认指针由系统采集，只有放大或点击动画才需要额外的鼠标图层。
+    var drawsPointer: Bool { !hideCursor && effects.pointerSize > 100 }
+    var drawsClicks: Bool { !hideCursor && effects.clickEffect != "none" }
+    var needsOverlay: Bool { showKeys || drawsPointer || drawsClicks }
+
     /// 画面裁剪与按键显示共用相对于所选显示器的录制范围。
     var cropRect: CGRect? {
         guard mode == "region" else { return nil }
@@ -35,7 +40,10 @@ private extension Request {
     private var targets: [String: SCWindow] = [:]
     private var displays: [String: Display] = [:]
     private var notify: (@Sendable (Update) -> Void)?
-    private var active: (id: String, stream: SCStream, audio: AudioCapture, keys: KeyDisplay?, writer: VideoWriter)?
+    private var active: (
+        id: String, stream: SCStream, audio: AudioCapture,
+        keys: KeyDisplay?, pointer: PointerDisplay?, writer: VideoWriter
+    )?
 
     /// 为一次预选分配临时引用，窗口按桌面前后顺序排列，方便鼠标点选。
     func sources() async throws -> Catalog {
@@ -149,7 +157,7 @@ private extension Request {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let audioDisplay: SCDisplay?
-        let keyTarget: KeyDisplay.Target
+        let inputTarget: InputTarget
         if request.mode == "window" {
             // 只按原进程和窗口编号匹配，保留被其他应用遮挡时的独立窗口采集。
             guard let selected = targets[request.sourceID], let owner = selected.owningApplication,
@@ -158,7 +166,7 @@ private extension Request {
                   }) else { throw recordingError("目标窗口已关闭或最小化，请重新选择。") }
             filter = SCContentFilter(desktopIndependentWindow: window)
             audioDisplay = content.displays.first
-            keyTarget = .window(pid: owner.processID, id: window.windowID)
+            inputTarget = .window(pid: owner.processID, id: window.windowID)
         } else {
             // 显示器的尺寸或缩放变化会使框选位置失效，不能沿用旧坐标。
             guard request.mode == "display" || request.mode == "region",
@@ -177,7 +185,7 @@ private extension Request {
 
             // 前台窗口使用桌面坐标，副屏原点可能为负，选区无需再乘 Retina 倍率。
             let frame = display.frame
-            keyTarget = .area(request.cropRect?.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame)
+            inputTarget = .area(request.cropRect?.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame)
         }
         let config = try configuration(filter, request: request)
 
@@ -185,16 +193,19 @@ private extension Request {
         let writer = try VideoWriter(request: request, filter: filter, configuration: config, notify: notify)
         let stream = SCStream(filter: filter, configuration: config, delegate: writer)
         let audio = AudioCapture(writer: writer)
-        let keys = request.showKeys ? KeyDisplay(target: keyTarget, writer: writer) : nil
+        let keys = request.showKeys ? KeyDisplay(target: inputTarget, writer: writer, effects: request.effects) : nil
+        let pointer = PointerDisplay(target: inputTarget, writer: writer, request: request, configuration: config)
         do {
             // 画面流与系统声音独立，三种模式使用相同的混音流程。
             try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
             try await audio.start(request: request, display: audioDisplay)
             try keys?.start()
+            try pointer?.start()
             try await stream.startCapture()
-            active = (request.sessionID, stream, audio, keys, writer)
+            active = (request.sessionID, stream, audio, keys, pointer, writer)
         } catch {
             keys?.stop()
+            pointer?.stop()
             await audio.stop()
             writer.cancel()
             throw error
@@ -247,12 +258,12 @@ private extension Request {
         }
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(request.frameRate))
         config.queueDepth = 5
-        // 叠加键帽时使用可直接绘制的 BGRA，关闭后保持原来的 NV12 直通编码。
-        config.pixelFormat = request.showKeys ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        // 鼠标效果和键帽共用 BGRA 图层，全部关闭时保持 NV12 直通编码。
+        config.pixelFormat = request.needsOverlay ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.colorSpaceName = CGColorSpace.itur_709
-        if !request.showKeys { config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2 }
-        // 只改变采集流里的指针，桌面操作保持不变。
-        config.showsCursor = !request.hideCursor
+        if !request.needsOverlay { config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2 }
+        // 放大时只在编码画面里重绘一次指针，桌面上的系统指针保持不变。
+        config.showsCursor = !request.hideCursor && !request.drawsPointer
         if request.mode == "window" {
             // 独立窗口优先取最高可用的源分辨率，再按所选输出尺寸缩放。
             config.captureResolution = .best
@@ -268,9 +279,15 @@ private extension Request {
     func setPaused(sessionID: String, paused: Bool) async throws -> Stats {
         // 暂停期间不接收按键，恢复时等媒体时钟生效后再开始监听。
         guard let active, active.id == sessionID else { throw recordingError("录制会话已失效。") }
-        if paused { active.keys?.setPaused(true) }
+        if paused {
+            active.keys?.setPaused(true)
+            active.pointer?.stop()
+        }
         let stats = try await active.writer.setPaused(paused)
-        if !paused { active.keys?.setPaused(false) }
+        if !paused {
+            active.keys?.setPaused(false)
+            try active.pointer?.start()
+        }
         return stats
     }
 
@@ -281,6 +298,7 @@ private extension Request {
         defer { self.active = nil }
         let end = CMClockGetTime(CMClockGetHostTimeClock())
         active.keys?.stop()
+        active.pointer?.stop()
         active.writer.stop(at: end)
         try? await active.stream.stopCapture()
         await active.audio.stop()

@@ -1,15 +1,17 @@
 import AppKit
 import Carbon.HIToolbox
 
+/// 鼠标和按键共用开录时确认的窗口身份或桌面范围。
+enum InputTarget {
+    case window(pid: pid_t, id: CGWindowID)
+    case area(CGRect)
+}
+
 /// 只为录制范围内的前台窗口生成键帽，按键内容不发送到宿主。
 @MainActor final class KeyDisplay {
-    enum Target {
-        case window(pid: pid_t, id: CGWindowID)
-        case area(CGRect)
-    }
-
-    private let target: Target
+    private let target: InputTarget
     private let writer: VideoWriter
+    private let combinationsOnly: Bool
     private var tap: CFMachPort?
     private var focusTimer: DispatchSourceTimer?
     private var lastWindowID: CGWindowID?
@@ -18,10 +20,11 @@ import Carbon.HIToolbox
     private var fnHeld = false
 
     /// 使用开始录制时重新核对过的窗口或屏幕范围。
-    init(target: Target, writer: VideoWriter) {
+    init(target: InputTarget, writer: VideoWriter, effects: InputEffects) {
         // 不跨会话复用按键状态。
         self.target = target
         self.writer = writer
+        combinationsOnly = effects.keyContent == "combinations"
     }
 
     /// 在主线程被动接收按键事件，不修改或拦截正常输入。
@@ -173,16 +176,23 @@ import Carbon.HIToolbox
         if flags.contains(.shift) { modifiers.append("⇧") }
         if flags.contains(.command) { modifiers.append("⌘") }
 
+        // 仅组合键模式下，独立输入不解析键名。松开最后一个修饰键也结束当前组合。
+        if combinationsOnly && modifiers.isEmpty {
+            pressed.removeAll()
+            writer.showKeys(nil)
+            return
+        }
+
         // 保留同时按住的键；松开时让最后一个完整组合停留片刻。
         pressed.removeAll { $0.code == key.keyCode }
         if type == .keyDown {
             pressed.append((key.keyCode, Self.label(key)))
-        } else if type == .flagsChanged && key.keyCode == 57 {
+        } else if !combinationsOnly && type == .flagsChanged && key.keyCode == 57 {
             writer.showKeys(modifiers + ["Caps Lock"])
             writer.showKeys(nil)
             return
         }
-        if pressed.isEmpty && modifiers.isEmpty {
+        if pressed.isEmpty && (combinationsOnly || modifiers.isEmpty) {
             writer.showKeys(nil)
         } else if type == .keyDown || modifiers.count > previousCount {
             writer.showKeys(modifiers + pressed.map(\.label))

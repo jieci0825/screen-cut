@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -9,7 +10,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let audio: AudioMixer?
-    private let keys: KeyOverlay?
+    private let overlay: InputOverlay?
     private let filter: SCContentFilter
     private let configuration: SCStreamConfiguration
     private let sessionID: String
@@ -28,7 +29,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stats = Stats(elapsedUs: 0, frames: 0, dropped: 0, maxGapUs: 0)
     private var accepting = true
     private var timer: DispatchSourceTimer?
-    private var keyTimer: DispatchSourceTimer?
+    private var overlayTimer: DispatchSourceTimer?
 
     /// 根据实际输出像素和录制帧率计算 HEVC 目标平均码率。
     private static func videoBitrate(_ request: Request, pixels: Int) -> Int {
@@ -49,7 +50,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         return max(350_000, request.frameRate == 60 ? base * 3 / 2 : base)
     }
 
-    /// 按本次采集帧率配置 HEVC，仅开启按键显示时准备合成缓冲区。
+    /// 按本次采集帧率配置 HEVC，仅需要叠加输入效果时准备合成缓冲区。
     init(
         request: Request,
         filter: SCContentFilter,
@@ -94,9 +95,9 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
-        // 关闭按键显示时保持系统原帧直通，不分配额外的绘制资源。
-        keys = request.showKeys ? KeyOverlay(width: width, height: height) : nil
-        let attributes: [String: Any]? = request.showKeys ? [
+        // 没有鼠标效果和键帽时保持系统原帧直通。
+        overlay = InputOverlay(request: request, width: width, height: height)
+        let attributes: [String: Any]? = request.needsOverlay ? [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
@@ -157,13 +158,13 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             clock.resume()
             timer = clock
 
-            // 无音轨、窗口静止时也需要准时展示按键和清除提示。
-            if keys != nil {
+            // 无音轨、窗口静止时也要更新指针位置并按时清除动画。
+            if overlay != nil {
                 let refresh = DispatchSource.makeTimerSource(queue: queue)
                 refresh.schedule(deadline: .now() + interval.seconds, repeating: interval.seconds)
-                refresh.setEventHandler { [weak self] in self?.refreshKeys() }
+                refresh.setEventHandler { [weak self] in self?.refreshOverlay() }
                 refresh.resume()
-                keyTimer = refresh
+                overlayTimer = refresh
             }
         }
     }
@@ -179,7 +180,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             let elapsed = min(durationLimit, (pausedAt ?? now) - origin)
             if paused && pausedAt == nil {
                 pausedAt = now
-                keys?.update([], at: elapsed.seconds)
+                overlay?.clear()
                 audio?.pause(at: elapsed)
             } else if !paused && pausedAt != nil {
                 // 用暂停点作为新片段的起点，所有时间戳仍属于同一条媒体时间轴。
@@ -218,29 +219,49 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async {
             guard self.accepting, self.stopTime == nil, self.pausedAt == nil,
                   let origin = self.origin, now >= origin, now >= self.resumedAt else { return }
-            self.keys?.update(labels, at: (now - origin).seconds)
+            self.overlay?.keys?.update(labels, at: (now - origin).seconds)
         }
     }
 
-    /// 真实画面没有及时更新时，用最后一张干净的窗口画面刷新键帽。
-    private func refreshKeys() {
+    /// 指针可在首帧到达前就位，离开录制区域时传入空图层。
+    func showPointer(_ image: CIImage?) {
+        // 采集与补帧在同一队列读取最近的指针位置。
+        queue.async {
+            guard self.accepting, self.stopTime == nil, self.pausedAt == nil else { return }
+            self.overlay?.pointer = image
+        }
+    }
+
+    /// 将点击时间换算为扣除暂停时长的视频时间。
+    func showClick(at point: CGPoint) {
+        // 丢弃开录前、暂停期间和停止后到达的点击。
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        queue.async {
+            guard self.accepting, self.stopTime == nil, self.pausedAt == nil,
+                  let origin = self.origin, now >= origin, now >= self.resumedAt else { return }
+            self.overlay?.click = (point, (now - origin).seconds)
+        }
+    }
+
+    /// 真实画面没有及时更新时，用最后一张干净的窗口画面刷新输入效果。
+    private func refreshOverlay() {
         // 为在途的采集帧留出一帧时间，避免补帧抢占实际画面的时间戳。
-        guard accepting, stopTime == nil, pausedAt == nil, let keys, let origin, let lastImage else { return }
+        guard accepting, stopTime == nil, pausedAt == nil, let overlay, let origin, let lastImage else { return }
         let pts = CMClockGetTime(CMClockGetHostTimeClock()) - origin - interval
-        guard pts >= lastSubmitted + interval, keys.needsFrame(at: pts.seconds),
+        guard pts >= lastSubmitted + interval, overlay.needsFrame(at: pts.seconds),
               input.isReadyForMoreMediaData else { return }
         _ = append(lastImage, at: pts)
     }
 
-    /// 采集帧、静止补帧和尾帧共用同一份键帽状态。
+    /// 采集帧、静止补帧和尾帧共用同一份输入效果状态。
     private func append(_ image: CVPixelBuffer, at pts: CMTime) -> Bool {
-        // 宿主的停止命令仍在路上时，采集帧和键帽补帧都不能越过定时终点。
+        // 宿主的停止命令仍在路上时，采集帧和静止补帧都不能越过定时终点。
         guard pts < durationLimit else { return false }
 
-        // 临时无法合成键帽时保留窗口画面，下一帧仍然可以重试。
+        // 临时无法合成图层时保留窗口画面，下一帧仍然可以重试。
         let output: CVPixelBuffer
         do {
-            output = try keys?.render(image, at: pts.seconds, pool: adaptor.pixelBufferPool) ?? image
+            output = try overlay?.render(image, at: pts.seconds, pool: adaptor.pixelBufferPool) ?? image
         } catch {
             warn(error.localizedDescription)
             output = image
@@ -335,7 +356,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 停止等待期间不再按墙钟推进音轨。
         queue.async {
             self.stopTime = self.pausedAt ?? time
-            self.keyTimer?.cancel()
+            self.overlayTimer?.cancel()
             self.timer?.cancel()
         }
     }
@@ -345,7 +366,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 关闭定时器后再终止空写入器。
         queue.sync {
             accepting = false
-            keyTimer?.cancel()
+            overlayTimer?.cancel()
             timer?.cancel()
             if writer.status == .writing { writer.cancelWriting() }
         }
@@ -361,7 +382,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 if !warning.isEmpty { report() }
             }
             accepting = false
-            keyTimer?.cancel()
+            overlayTimer?.cancel()
             timer?.cancel()
             guard let origin, let stopTime, let lastImage, writer.status == .writing else {
                 if writer.status == .writing { writer.cancelWriting() }

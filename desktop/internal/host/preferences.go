@@ -49,12 +49,13 @@ func (s RecordingDefaults) normalized() RecordingDefaults {
 	return s
 }
 
-// Preferences 保存提示音、录制默认值、保存位置和完成后的动作。
+// Preferences 保存录制默认值、输入效果、快捷键、提示音、保存位置和完成后的动作。
 type Preferences struct {
 	Shortcuts        Shortcuts              `json:"shortcuts"`
 	PlaySound        bool                   `json:"playSound"`
 	CompletionAction CompletionAction       `json:"completionAction"`
 	Recording        RecordingDefaults      `json:"recording"`
+	Effects          recording.InputEffects `json:"effects"`
 	Directory        string                 `json:"directory"`
 	Files            project.FileSettings   `json:"files"`
 }
@@ -98,6 +99,7 @@ func (d *Desktop) loadPreferences() {
 		d.prefs.Directory = d.defaultDirectory
 	}
 	d.prefs.Recording = d.prefs.Recording.normalized()
+	d.prefs.Effects = d.prefs.Effects.Normalized()
 	d.prefs.Files = d.prefs.Files.Normalized()
 	if !d.prefs.Recording.RememberRegion {
 		d.prefs.LastRegion = savedRegion{}
@@ -198,6 +200,19 @@ func (d *Desktop) SetFileSettings(files project.FileSettings) error {
 	defer d.gate.Unlock()
 	next := d.prefs
 	next.Files = files
+	return d.savePreferences(next)
+}
+
+// SetInputEffects 保存下次录制使用的鼠标和按键显示偏好。
+func (d *Desktop) SetInputEffects(effects recording.InputEffects) error {
+	// 仅加载旧配置时允许回退，设置窗口必须提交受支持的档位。
+	if effects != effects.Normalized() {
+		return errors.New("鼠标与按键设置无效，请重新选择")
+	}
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	next := d.prefs
+	next.Effects = effects
 	return d.savePreferences(next)
 }
 

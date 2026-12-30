@@ -1,5 +1,4 @@
 //! Windows Graphics Capture 在读取像素前按需裁剪，只将选定范围交给编码器。
-use crate::key_overlay::KeyTarget;
 use crate::media;
 use crate::mygo::{Error, Region, Request, Stats, Update};
 use crate::{Notify, Target};
@@ -7,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use windows::Win32::Foundation::RECT;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -14,6 +14,14 @@ use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
+
+/// 鼠标和按键共用实际窗口身份或裁剪后的桌面范围。
+#[derive(Clone, Copy)]
+pub enum InputTarget {
+    Window(Window, u32),
+    Area(RECT),
+}
 
 pub struct Recording {
     pub id: String,
@@ -46,6 +54,12 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// 停止或目标关闭后，排空采集线程期间不再读取鼠标。
+    pub fn accepts_input(&self) -> bool {
+        // 与采集线程共用暂停标记，正常暂停期间编码线程还会挂起等待。
+        !self.paused.load(Ordering::Acquire)
+    }
+
     /// 收到停止请求后，即使采集线程仍在排空，也不再刷新按键。
     pub fn show_keys(&self) -> bool {
         // 只读取本次录制启动时的选择和停止状态。
@@ -78,12 +92,12 @@ impl Progress {
 }
 
 impl Recording {
-    /// 固定本次录制的按键显示范围，画面队列最多容纳三帧。
+    /// 固定本次录制的输入显示范围，画面队列最多容纳三帧。
     pub(super) fn start(target: Target, request: Request, notify: Notify) -> Result<Self, Error> {
         // 裁剪坐标相对于显示器，判断前台窗口是否在录制范围内则使用桌面坐标。
         let region = (request.mode == "region").then_some(request.region.clone());
-        let (key_target, display_size) = match target {
-            Target::Window(window, pid) => (KeyTarget::Window(window, pid), None),
+        let (input_target, display_size) = match target {
+            Target::Window(window, pid) => (InputTarget::Window(window, pid), None),
             Target::Display(_, mut rect) => {
                 let size = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
                 if let Some(r) = &region {
@@ -92,7 +106,7 @@ impl Recording {
                     rect.right = rect.left + r.width as i32;
                     rect.bottom = rect.top + r.height as i32;
                 }
-                (KeyTarget::Area(rect), Some(size))
+                (InputTarget::Area(rect), Some(size))
             }
         };
 
@@ -105,8 +119,8 @@ impl Recording {
             show_keys: Arc::new(AtomicBool::new(request.show_keys)),
             paused: Arc::new(AtomicBool::new(false)),
         };
-        // 旧版 Windows 只能沿用默认设置，显式要求隐藏时由采集库检查支持情况。
-        let cursor = if request.hide_cursor {
+        // 放大时关闭 WGC 自带的指针，避免在视频中出现两枚光标。
+        let cursor = if request.hide_cursor || request.effects.pointer_size > 100 {
             CursorCaptureSettings::WithoutCursor
         } else if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
             CursorCaptureSettings::WithCursor
@@ -130,7 +144,7 @@ impl Recording {
         // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
         let status = progress.clone();
         let writer = thread::spawn(move || {
-            let result = media::encode(&request, receiver, &status, key_target);
+            let result = media::encode(&request, receiver, &status, input_target);
             if let Err(message) = &result {
                 status.report(Stats::default(), message.clone());
             }
@@ -163,6 +177,7 @@ impl Recording {
     pub fn finish(self) -> Result<Stats, Error> {
         // 系统已关闭窗口时仍要等待文件索引写完。
         let end = media::capture_time();
+        self.progress.paused.store(true, Ordering::Release);
         self.progress.show_keys.store(false, Ordering::Release);
         if let Err(error) = self.control.stop() {
             self.progress.report(Stats::default(), error.to_string());
@@ -266,6 +281,7 @@ impl GraphicsCaptureApiHandler for Handler {
     /// 目标关闭后允许编码器保留已经收到的内容。
     fn on_closed(&mut self) -> Result<(), String> {
         // 消失的目标不得替换为其他窗口。
+        self.progress.paused.store(true, Ordering::Release);
         self.progress.show_keys.store(false, Ordering::Release);
         self.progress.report(Stats::default(), "录制目标已关闭或断开".into());
         Ok(())

@@ -65,6 +65,16 @@ type Region struct {
 	Height int
 }
 
+// InputEffects 的尺寸按百分比传递，停留时间从松开按键时起算。
+type InputEffects struct {
+	ClickEffect   string
+	PointerSize   int
+	KeyPosition   string
+	KeyContent    string
+	KeyDurationMs int
+	KeySize       int
+}
+
 type Request struct {
 	SessionID       string
 	Mode            string
@@ -78,6 +88,7 @@ type Request struct {
 	FrameRate       int
 	Resolution      string
 	DurationSeconds int
+	Effects         InputEffects
 }
 
 type Update struct {

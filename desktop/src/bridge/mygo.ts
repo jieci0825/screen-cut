@@ -39,6 +39,15 @@ export interface FileSettings {
   timeSeparator: string;
 }
 
+export interface InputEffects {
+  clickEffect: string;
+  pointerSize: number;
+  keyPosition: string;
+  keyContent: string;
+  keyDurationMs: number;
+  keySize: number;
+}
+
 export interface JobSnapshot {
   sequence: number;
   jobId: string;
@@ -74,6 +83,7 @@ export interface PreferenceView {
   playSound: boolean;
   completionAction: CompletionAction;
   recording: RecordingDefaults;
+  effects: InputEffects;
   directory: string;
   files: FileSettings;
   initialMode: string;
@@ -197,6 +207,8 @@ export const Desktop = {
   setCompletionAction: bind<[CompletionAction], void>("Desktop.SetCompletionAction", (action: CompletionAction) => [action]),
   /** SetFileSettings 保存文件管理偏好，根目录只能通过系统选择器修改。 */
   setFileSettings: bind<[FileSettings], void>("Desktop.SetFileSettings", (files: FileSettings) => [files]),
+  /** SetInputEffects 保存下次录制使用的鼠标和按键显示偏好。 */
+  setInputEffects: bind<[InputEffects], void>("Desktop.SetInputEffects", (effects: InputEffects) => [effects]),
   /** SetPlaySound 保存开始和停止录制时的提示音开关。 */
   setPlaySound: bind<[boolean], void>("Desktop.SetPlaySound", (enabled: boolean) => [enabled]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */

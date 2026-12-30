@@ -28,6 +28,7 @@ func (e engine) Start(sessionID, path string, options recording.StartOptions) er
 		FrameRate:       options.Settings.FrameRate,
 		Resolution:      options.Settings.Resolution,
 		DurationSeconds: options.Settings.DurationSeconds,
+		Effects:         capture.InputEffects(options.Effects),
 	})
 }
 

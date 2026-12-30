@@ -2,6 +2,7 @@
 mod key_overlay;
 mod media;
 mod mygo;
+mod pointer_overlay;
 mod recorder;
 
 use mygo::{closer, Catalog, Closer, Context, Display, Engine, Error, Media, Request, Source, Stats, Update};

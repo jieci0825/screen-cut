@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, shallowRef } from 'vue'
+import { onMounted, ref, shallowRef } from 'vue'
 import {
     AppWindow,
     CalendarDays,
@@ -38,6 +38,7 @@ import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPT
 import type {
     CompletionAction,
     FileSettings,
+    InputEffects,
     PreferenceView,
     RecordingDefaults,
     ShortcutAction,
@@ -93,6 +94,35 @@ const DEFAULT_MODE_OPTIONS = {
     window: '窗口',
     last: '沿用上次',
 }
+const CLICK_EFFECT_OPTIONS = {
+    none: '无',
+    ripple: '扩散波纹',
+    highlight: '圆形高亮',
+}
+const POINTER_SIZE_OPTIONS = {
+    100: '100%',
+    150: '150%',
+    200: '200%',
+}
+const KEY_POSITION_OPTIONS = {
+    left: '左下角',
+    center: '底部居中',
+    right: '右下角',
+}
+const KEY_CONTENT_OPTIONS = {
+    all: '全部按键',
+    combinations: '仅组合键',
+}
+const KEY_DURATION_OPTIONS = {
+    500: '0.5 秒',
+    1000: '1 秒',
+    2000: '2 秒',
+}
+const KEY_SIZE_OPTIONS = {
+    80: '小',
+    100: '中',
+    120: '大',
+}
 const COMPLETION_ACTIONS: Record<CompletionAction, string> = {
     saveOnly: '仅保存原片',
     openEditor: '打开剪辑窗口',
@@ -104,16 +134,6 @@ const active = shallowRef<(typeof SECTIONS)[number]>(SECTIONS[0])
 const settings = ref<PreferenceView>()
 const pending = ref(false)
 const issue = ref('')
-
-// 仍处于预览阶段的选项不写入录制偏好。
-const effects = reactive({
-    clickEffect: '无',
-    pointerSize: '100%',
-    keyPosition: '左下角',
-    keyContent: '全部按键',
-    keyDuration: '1 秒',
-    keySize: '中',
-})
 
 /** 从宿主读取真实偏好，设置窗口本身不请求录屏权限。 */
 async function loadPreferences() {
@@ -177,6 +197,26 @@ async function saveRecording(change: Partial<RecordingDefaults>) {
         await desktopApi.setRecordingDefaults(next)
     } catch (error) {
         settings.value.recording = previous
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
+    }
+}
+
+/** 保存成功后让预览和下一次录制使用相同的显示参数。 */
+async function saveEffects(change: Partial<InputEffects>) {
+    // 保留未调整的选项，失败时继续显示上次保存的值。
+    if (!settings.value || pending.value) return
+    const next = {
+        ...settings.value.effects,
+        ...change,
+    }
+    issue.value = ''
+    pending.value = true
+    try {
+        await desktopApi.setInputEffects(next)
+        settings.value.effects = next
+    } catch (error) {
         issue.value = errorMessage(error)
     } finally {
         pending.value = false
@@ -374,56 +414,70 @@ onMounted(loadPreferences)
             </section>
 
             <section v-show="active.id === 'input'">
-                <InputPreview v-bind="effects" />
+                <InputPreview v-bind="settings.effects" />
                 <h2>鼠标</h2>
                 <div class="group">
                     <SettingRow
-                        v-model="effects.clickEffect"
+                        :model-value="settings.effects.clickEffect"
                         :icon="MousePointerClick"
                         label="鼠标点击效果"
-                        :options="['无', '扩散波纹', '圆形高亮']"
+                        :options="CLICK_EFFECT_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ clickEffect: String($event) })"
                     />
                     <SettingRow
-                        v-model="effects.pointerSize"
+                        :model-value="String(settings.effects.pointerSize)"
                         :icon="MousePointer2"
                         label="鼠标指针大小"
-                        :options="['100%', '150%', '200%']"
+                        :options="POINTER_SIZE_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ pointerSize: Number($event) })"
                     />
                 </div>
 
                 <h2>按键</h2>
                 <div class="group">
                     <SettingRow
-                        v-model="effects.keyPosition"
+                        :model-value="settings.effects.keyPosition"
                         :icon="PanelBottom"
                         label="按键显示位置"
-                        :options="['左下角', '底部居中', '右下角']"
+                        :options="KEY_POSITION_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ keyPosition: String($event) })"
                     />
                     <SettingRow
-                        v-model="effects.keyContent"
+                        :model-value="settings.effects.keyContent"
                         :icon="Keyboard"
                         label="按键显示内容"
-                        :options="['全部按键', '仅组合键']"
+                        hint="「仅组合键」包含 Shift + 字母。"
+                        :options="KEY_CONTENT_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ keyContent: String($event) })"
                     />
                     <SettingRow
-                        v-model="effects.keyDuration"
+                        :model-value="String(settings.effects.keyDurationMs)"
                         :icon="Timer"
                         label="按键停留时间"
-                        :options="['0.5 秒', '1 秒', '2 秒']"
+                        :options="KEY_DURATION_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ keyDurationMs: Number($event) })"
                     />
                     <SettingRow
-                        v-model="effects.keySize"
+                        :model-value="String(settings.effects.keySize)"
                         :icon="LetterText"
                         label="按键显示大小"
-                        :options="['小', '中', '大']"
+                        :options="KEY_SIZE_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveEffects({ keySize: Number($event) })"
                     />
                 </div>
+                <p class="help">下次录制时生效。请在录制面板开启「录制鼠标光标」或「显示按键」。</p>
             </section>
 
             <section v-show="active.id === 'completion'">

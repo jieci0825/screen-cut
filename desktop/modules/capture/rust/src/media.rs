@@ -1,7 +1,8 @@
 //! Media Foundation 编码与回读，所有 COM 对象都在创建它们的工作线程上释放。
-use crate::key_overlay::{KeyOverlay, KeyTarget};
+use crate::key_overlay::KeyOverlay;
 use crate::mygo::{Media, Request, Stats};
-use crate::recorder::{Message, Picture, Progress};
+use crate::pointer_overlay::PointerOverlay;
+use crate::recorder::{InputTarget, Message, Picture, Progress};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows::core::{Result as WinResult, GUID, HSTRING};
@@ -262,16 +263,26 @@ impl Sink {
     }
 
     /// 提交一张独立的 BGRA 样本，所有时间均使用 100 纳秒单位。
-    fn write(&self, pixels: &[u8], timestamp: i64, keys: Option<&mut KeyOverlay>) -> WinResult<()> {
+    fn write(
+        &self,
+        pixels: &[u8],
+        timestamp: i64,
+        pointer: Option<&mut PointerOverlay>,
+        keys: Option<&mut KeyOverlay>,
+    ) -> WinResult<()> {
         // 目标缓冲区按源长度创建，只在 Lock 与 Unlock 之间访问裸指针。
         unsafe {
             let buffer = MFCreateMemoryBuffer(pixels.len() as u32)?;
             let mut dest = std::ptr::null_mut();
             buffer.Lock(&mut dest, None, None)?;
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), dest, pixels.len());
-            // 在独立的编码缓冲区绘制，静止帧和尾帧都可重新使用干净的底图。
+            // 先画鼠标再画键帽，静止帧和尾帧都可重新使用干净的底图。
+            let frame = std::slice::from_raw_parts_mut(dest, pixels.len());
+            if let Some(pointer) = pointer {
+                pointer.blend(frame, self.width, self.height);
+            }
             if let Some(keys) = keys {
-                keys.blend(std::slice::from_raw_parts_mut(dest, pixels.len()));
+                keys.blend(frame);
                 keys.dirty = false;
             }
             buffer.Unlock()?;
@@ -285,12 +296,12 @@ impl Sink {
     }
 }
 
-/// 以首帧为零点编码，静止时按需更新键帽，停止时补一张尾帧。
+/// 以首帧为零点编码，静止时按需更新输入效果，停止时补一张尾帧。
 pub fn encode(
     request: &Request,
     receiver: Receiver<Message>,
     progress: &Progress,
-    target: KeyTarget,
+    target: InputTarget,
 ) -> Result<Stats, String> {
     // 没有任何画面时不创建空 MP4。
     let Ok(Message::Frame(first)) = receiver.recv() else {
@@ -306,7 +317,12 @@ pub fn encode(
     let mut last = sink.fit(first);
     let mut pts = 0;
     let mut submitted = 0;
-    sink.write(&last, pts, None).map_err(|e| e.to_string())?;
+    // 采集流隐藏了放大指针，首帧就需要补上它，并记住当前鼠标键状态。
+    let mut pointer = PointerOverlay::new(request);
+    if let Some(mouse) = pointer.as_mut().filter(|_| progress.accepts_input()) {
+        mouse.update(target, width, height);
+    }
+    sink.write(&last, pts, pointer.as_mut(), None).map_err(|e| e.to_string())?;
     let mut keys = progress.show_keys().then(KeyOverlay::default);
     let mut stats = Stats {
         frames: 1,
@@ -318,9 +334,9 @@ pub fn encode(
     // 按 WGC 的真实帧间隔写入。即使画面不动，进度也会按单调时钟推进。
     let mut report_at = Instant::now() + REPORT_INTERVAL;
     let end = loop {
-        // 暂停期间只等控制命令，不轮询按键或写入静止补帧。
+        // 暂停期间只等控制命令，不轮询鼠标、按键或写入静止补帧。
         let mut wait = report_at.saturating_duration_since(Instant::now());
-        if keys.is_some() && progress.show_keys() {
+        if pointer.is_some() || (keys.is_some() && progress.show_keys()) {
             wait = wait.min(Duration::from_millis(8));
         }
         let message = if paused_at.is_some() {
@@ -328,10 +344,15 @@ pub fn encode(
         } else {
             receiver.recv_timeout(wait)
         };
-        if let Some(overlay) = keys.as_mut().filter(|_| paused_at.is_none()) {
-            if progress.show_keys() && overlay.update(target, sink.width, sink.height).is_err() {
-                progress.keys_failed(stats.clone());
-                keys = None;
+        if paused_at.is_none() && progress.accepts_input() {
+            if let Some(mouse) = &mut pointer {
+                mouse.update(target, width, height);
+            }
+            if let Some(overlay) = &mut keys {
+                if progress.show_keys() && overlay.update(target, width, height, &request.effects).is_err() {
+                    progress.keys_failed(stats.clone());
+                    keys = None;
+                }
             }
         }
         match message {
@@ -347,7 +368,7 @@ pub fn encode(
                 }
                 last = sink.fit(frame);
                 submitted = next.max(submitted + 1);
-                sink.write(&last, submitted, keys.as_mut()).map_err(|e| e.to_string())?;
+                sink.write(&last, submitted, pointer.as_mut(), keys.as_mut()).map_err(|e| e.to_string())?;
                 stats.max_gap_us = stats.max_gap_us.max((next - pts) / 10);
                 stats.frames += 1;
                 pts = next;
@@ -358,6 +379,9 @@ pub fn encode(
                 let elapsed = (paused_at.unwrap_or(now) - origin).min(sink.duration_limit);
                 if paused && paused_at.is_none() {
                     paused_at = Some(now);
+                    if let Some(mouse) = &mut pointer {
+                        mouse.clear();
+                    }
                     if let Some(overlay) = &mut keys {
                         overlay.clear();
                     }
@@ -373,10 +397,12 @@ pub fn encode(
             Ok(Message::Stop(time)) => break time,
             Err(RecvTimeoutError::Disconnected) => break capture_time(),
             Err(RecvTimeoutError::Timeout) => {
-                // 给在途的窗口画面留一帧时间，键帽补帧不计入源窗口的更新统计。
+                // 给在途的窗口画面留一帧时间，输入效果补帧不计入源窗口的更新统计。
                 let next = (capture_time() - origin).min(sink.duration_limit) - sink.frame_ticks;
-                if next >= submitted + sink.frame_ticks && keys.as_ref().is_some_and(|overlay| overlay.dirty) {
-                    sink.write(&last, next, keys.as_mut()).map_err(|e| e.to_string())?;
+                let dirty = pointer.as_ref().is_some_and(PointerOverlay::needs_frame)
+                    || keys.as_ref().is_some_and(|overlay| overlay.dirty);
+                if next >= submitted + sink.frame_ticks && dirty {
+                    sink.write(&last, next, pointer.as_mut(), keys.as_mut()).map_err(|e| e.to_string())?;
                     submitted = next;
                 }
             }
@@ -393,7 +419,7 @@ pub fn encode(
         .max(submitted + sink.frame_ticks)
         .min(sink.duration_limit);
     if duration - submitted > sink.frame_ticks {
-        sink.write(&last, duration - sink.frame_ticks, keys.as_mut()).map_err(|e| e.to_string())?;
+        sink.write(&last, duration - sink.frame_ticks, pointer.as_mut(), keys.as_mut()).map_err(|e| e.to_string())?;
     }
     unsafe { sink.writer.Finalize() }.map_err(|e| e.to_string())?;
     stats.elapsed_us = duration / 10;

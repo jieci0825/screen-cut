@@ -6,10 +6,7 @@ import CoreText
 final class KeyOverlay {
     private let width: CGFloat
     private let height: CGFloat
-    private let context = CIContext(options: [
-        .cacheIntermediates: false,
-        .workingColorSpace: NSNull()
-    ])
+    private let effects: InputEffects
     private var labels: [String] = []
     private var count = 1
     private var layer: CIImage?
@@ -17,10 +14,11 @@ final class KeyOverlay {
     private var lastOpacity: CGFloat = 0
 
     /// 键帽在固定的编码画布内定位，跟随输出分辨率缩放。
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, effects: InputEffects) {
         // Core Image 使用左下角为原点的像素坐标。
         self.width = CGFloat(width)
         self.height = CGFloat(height)
+        self.effects = effects
     }
 
     /// nil 表示松开，空数组表示立即清空，其他值表示新的按键组合。
@@ -51,42 +49,37 @@ final class KeyOverlay {
         lastOpacity != opacity(at: time)
     }
 
-    /// 松开后停留一秒，再用 200 毫秒淡出。
+    /// 松开后按所选时长停留，再用 200 毫秒淡出。
     private func opacity(at time: Double) -> CGFloat {
         // 按住时保持不透明。
         guard layer != nil else { return 0 }
         guard let releasedAt else { return 1 }
-        return CGFloat(min(1, max(0, (releasedAt + 1.2 - time) / 0.2)))
+        let hold = Double(effects.keyDurationMs) / 1000
+        return CGFloat(min(1, max(0, (releasedAt + hold + 0.2 - time) / 0.2)))
     }
 
-    /// 在写入器提供的独立缓冲区内合成，不修改系统复用的采集帧。
-    func render(_ image: CVPixelBuffer, at time: Double, pool: CVPixelBufferPool?) throws -> CVPixelBuffer {
+    /// 返回当前帧的键帽图层，和鼠标共用一次画面合成。
+    func image(at time: Double) -> CIImage? {
         // 无提示时直接提交原始帧，并释放已消失的按键内容。
         let alpha = opacity(at: time)
         guard let layer, alpha > 0 else {
             self.layer = nil
             labels = []
             lastOpacity = 0
-            return image
+            return nil
         }
-        var output: CVPixelBuffer?
-        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) == kCVReturnSuccess,
-              let output else { throw recordingError("无法分配按键画面缓冲区。") }
 
         // 只对键帽调整透明度，保留底图尺寸和颜色。
-        let overlay = alpha == 1 ? layer : layer.applyingFilter("CIColorMatrix", parameters: [
+        lastOpacity = alpha
+        return alpha == 1 ? layer : layer.applyingFilter("CIColorMatrix", parameters: [
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
         ])
-        let base = CIImage(cvPixelBuffer: image)
-        context.render(overlay.composited(over: base), to: output, bounds: base.extent, colorSpace: nil)
-        lastOpacity = alpha
-        return output
     }
 
     /// 以实际字宽排列深色半透明键帽，过宽的组合等比缩小。
     private func draw(_ keys: [String]) -> CIImage? {
         // Core Text 可在录制队列使用，无需创建桌面浮窗。
-        let size = min(64, max(14, height * 0.03))
+        let size = min(64, max(14, height * 0.03)) * CGFloat(effects.keySize) / 100
         let font = NSFont.systemFont(ofSize: size, weight: .semibold)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -126,10 +119,17 @@ final class KeyOverlay {
         }
         guard let bitmap = canvas.makeImage() else { return nil }
 
-        // 固定在画面左下角，组合键和连按次数从左向右展开。
+        // 按缩放后的总宽度定位，避免长组合键向右溢出。
         let inset = floor(width * 0.04)
         let scale = min(1, (width - 2 * inset) / total, height * 0.22 / capHeight)
-        let position = CGAffineTransform(translationX: inset, y: round(height * 0.065))
+        let free = width - total * scale
+        let left: CGFloat
+        switch effects.keyPosition {
+        case "center": left = free / 2
+        case "right": left = free - inset
+        default: left = inset
+        }
+        let position = CGAffineTransform(translationX: round(left), y: round(height * 0.065))
         return CIImage(cgImage: bitmap).transformed(by: position.scaledBy(x: scale, y: scale))
     }
 }
