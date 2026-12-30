@@ -31,12 +31,15 @@ type Desktop struct {
 	closing          bool
 	settingsPath     string
 	prefs            preferencesFile
+	shortcutEdits    sync.Mutex
+	shortcutIssues   Shortcuts
 
-	// 窗口、菜单和当前预选只在主线程访问。
+	// 窗口、菜单、当前预选和快捷键录入只在主线程访问。
 	tray            *mygo.Tray
 	recorder        *mygo.Window
 	cancelCountdown func()
 	preferences     *mygo.Window
+	shortcutCapture chan string
 	editor          *mygo.Window
 	display         mygo.Display
 	catalog         capture.Catalog
@@ -90,6 +93,9 @@ func Initialize(d *Desktop) error {
 	// 预选和录制共用显示器身份，缩放变更后不可继续沿用旧范围。
 	mygo.Screen.OnDisplaysChanged(d.displaysChanged)
 	d.protectQuit()
+
+	// 先恢复全局快捷键，首次创建菜单时就能排除被占用的组合。
+	d.installShortcuts()
 	return d.installTray()
 }
 

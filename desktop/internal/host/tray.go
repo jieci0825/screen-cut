@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo"
 
@@ -14,6 +16,14 @@ const trayID = "screen-cut"
 
 // MyGo 原生菜单按内容确定宽度，在常驻菜单项右侧预留四个数字的宽度。
 const trayMenuPadding = "\u2007\u2007\u2007\u2007"
+
+// macOS 菜单沿用偏好设置中的修饰键符号和间距。
+var macShortcutSymbols = strings.NewReplacer(
+	"Ctrl+", "⌃ ",
+	"Alt+", "⌥ ",
+	"Shift+", "⇧ ",
+	"Super+", "⌘ ",
+)
 
 //go:embed tray.png
 var trayIcon []byte
@@ -44,11 +54,24 @@ func (d *Desktop) installTray() error {
 
 // menu 在录制期间提供暂停或继续，暂停中也可以直接停止。
 func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
-	// 采集到首帧后才允许暂停，切换期间等待原生写入器确认。
+	// 只为可用操作显示已经注册成功的快捷键。
+	prefs := d.Preferences()
 	var items []*mygo.MenuItem
+	addAction := func(action ShortcutAction, item *mygo.MenuItem) {
+		keys := *prefs.Shortcuts.field(action)
+		if !item.Disabled && keys != "" && *prefs.ShortcutIssues.field(action) == "" {
+			// macOS 的右对齐列也能显示小键盘组合，Windows 使用原生快捷键列。
+			if runtime.GOOS == "darwin" {
+				item.Badge = macShortcutSymbols.Replace(keys)
+			} else {
+				item.Accelerator = keys
+			}
+		}
+		items = append(items, item)
+	}
 	switch view.State {
 	case recording.Idle:
-		items = append(items, &mygo.MenuItem{
+		addAction(showRecorder, &mygo.MenuItem{
 			ID:    "record",
 			Label: "录制",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -73,14 +96,15 @@ func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
 		}
 
 		// 只控制打开菜单时的会话，迟到的点击不能影响下一次录制。
-		items = append(items, &mygo.MenuItem{
+		addAction(togglePause, &mygo.MenuItem{
 			ID:       "pause",
 			Label:    label,
 			Disabled: view.State != recording.Recording && view.State != recording.Paused,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				d.sessions.SetPaused(view.SessionID, view.State == recording.Recording)
 			},
-		}, &mygo.MenuItem{
+		})
+		addAction(stopRecording, &mygo.MenuItem{
 			ID:    "stop",
 			Label: "停止",
 			Click: func(*mygo.MenuItem, *mygo.Window) {

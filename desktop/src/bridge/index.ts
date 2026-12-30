@@ -10,6 +10,7 @@ export type {
     RecordingDefaults,
     Region,
     Settings as RecordingSettings,
+    ShortcutAction,
     Snapshot as RecordingSnapshot,
     Source,
 } from './mygo'

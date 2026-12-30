@@ -62,12 +62,14 @@ export interface OutputPlan {
 }
 
 export interface PreferenceView {
+  shortcuts: Shortcuts;
   playSound: boolean;
   completionAction: CompletionAction;
   recording: RecordingDefaults;
   directory: string;
   initialMode: string;
   canResetDirectory: boolean;
+  shortcutIssues: Shortcuts;
 }
 
 export interface Range {
@@ -97,6 +99,16 @@ export interface Settings {
   countdownSeconds: number;
   frameRate: number;
   resolution: string;
+}
+
+/** ShortcutAction 标识通用设置中可以绑定全局快捷键的操作。 */
+export type ShortcutAction = "showRecorder" | "togglePause" | "stopRecording";
+
+/** Shortcuts 按操作存放 MyGo 快捷键，空字符串表示未绑定。 */
+export interface Shortcuts {
+  showRecorder: string;
+  togglePause: string;
+  stopRecording: string;
 }
 
 export interface Snapshot {
@@ -146,6 +158,8 @@ export const Desktop = {
   cancelCountdown: bind<[], void>("Desktop.CancelCountdown", () => []),
   /** CancelExport 请求取消并等待 FFmpeg 退出。 */
   cancelExport: bind<[string], void>("Desktop.CancelExport", (jobID: string) => [jobID]),
+  /** CaptureShortcut 在输入框聚焦期间接收已被系统拦截的本应用快捷键。 */
+  captureShortcut: bind<[], string>("Desktop.CaptureShortcut", () => []),
   /** ChangeSaveDirectory 使用系统选择的目录或恢复默认位置，从下一次录制生效。 */
   changeSaveDirectory: bind<[boolean], void>("Desktop.ChangeSaveDirectory", (reset: boolean) => [reset]),
   /** CopyVideo 将已保存的视频作为文件放到系统剪贴板。 */
@@ -158,7 +172,7 @@ export const Desktop = {
   openDirectory: bind<[], void>("Desktop.OpenDirectory", () => []),
   /** PlanClip 使用当前原片长度校验播放器选区。 */
   planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
-  /** Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。 */
+  /** Preferences 返回已保存的偏好、目录状态和当前无法启用的快捷键。 */
   preferences: bind<[], PreferenceView>("Desktop.Preferences", () => []),
   /** PreviewURL 返回当前系统 WebView 识别的只读媒体地址。 */
   previewURL: bind<[string], string>("Desktop.PreviewURL", (projectID: string) => [projectID]),
@@ -176,6 +190,8 @@ export const Desktop = {
   setPlaySound: bind<[boolean], void>("Desktop.SetPlaySound", (enabled: boolean) => [enabled]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */
   setRecordingDefaults: bind<[RecordingDefaults], void>("Desktop.SetRecordingDefaults", (settings: RecordingDefaults) => [settings]),
+  /** SetShortcut 注册成功并保存后才释放旧组合，传入空字符串可清除绑定。 */
+  setShortcut: bind<[ShortcutAction, string], void>("Desktop.SetShortcut", (action: ShortcutAction, keys: string) => [action, keys]),
   /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */
   sources: bind<[], Catalog>("Desktop.Sources", () => []),
   /** Start 固定本次选项，授权和倒计时完成后才创建录制会话。 */

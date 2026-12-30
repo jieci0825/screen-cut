@@ -39,6 +39,7 @@ import type {
     CompletionAction,
     PreferenceView,
     RecordingDefaults,
+    ShortcutAction,
 } from './bridge'
 
 const SECTIONS = [
@@ -70,18 +71,21 @@ const SECTIONS = [
 ] as const
 const SHORTCUTS = [
     {
+        id: 'showRecorder',
         label: '唤起录制面板',
         icon: AppWindow,
     },
     {
+        id: 'togglePause',
         label: '暂停 / 继续录制',
         icon: CirclePause,
     },
     {
+        id: 'stopRecording',
         label: '停止录制',
         icon: CircleStop,
     },
-]
+] as const
 const DEFAULT_MODE_OPTIONS = {
     display: '全屏',
     region: '选区',
@@ -122,6 +126,23 @@ async function loadPreferences() {
         settings.value = await desktopApi.preferences()
     } catch (error) {
         issue.value = errorMessage(error)
+    }
+}
+
+/** 仅在宿主注册并保存成功后更新快捷键，允许重试启动时被占用的组合。 */
+async function saveShortcut(action: ShortcutAction, keys: string) {
+    // 每次只修改一个操作，注册失败时继续显示原来的组合。
+    if (!settings.value || pending.value) return
+    issue.value = ''
+    pending.value = true
+    try {
+        await desktopApi.setShortcut(action, keys)
+        settings.value.shortcuts[action] = keys
+        settings.value.shortcutIssues[action] = ''
+    } catch (error) {
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
     }
 }
 
@@ -232,14 +253,21 @@ onMounted(loadPreferences)
                 <div class="group">
                     <SettingRow
                         v-for="shortcut in SHORTCUTS"
-                        :key="shortcut.label"
+                        :key="shortcut.id"
                         :icon="shortcut.icon"
                         :label="shortcut.label"
+                        :hint="settings.shortcutIssues[shortcut.id]"
                     >
-                        <ShortcutField :label="shortcut.label" />
+                        <ShortcutField
+                            :model-value="settings.shortcuts[shortcut.id]"
+                            :label="shortcut.label"
+                            :disabled="pending"
+                            @update:model-value="saveShortcut(shortcut.id, $event)"
+                            @issue="issue = $event"
+                        />
                     </SettingRow>
                 </div>
-                <p class="help">点按右侧输入框录入快捷键，按 Esc 取消，按退格键清除。</p>
+                <p class="help">点按输入框，按下组合键或 F1 至 F12。按 Esc 取消，按退格键清除。</p>
 
                 <h2>声音</h2>
                 <div class="group">

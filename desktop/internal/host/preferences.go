@@ -50,6 +50,7 @@ func (s RecordingDefaults) normalized() RecordingDefaults {
 
 // Preferences 保存提示音、录制默认值、保存位置和完成后的动作。
 type Preferences struct {
+	Shortcuts        Shortcuts              `json:"shortcuts"`
 	PlaySound        bool                   `json:"playSound"`
 	CompletionAction CompletionAction       `json:"completionAction"`
 	Recording        RecordingDefaults      `json:"recording"`
@@ -103,9 +104,10 @@ type PreferenceView struct {
 	Preferences
 	InitialMode       string    `json:"initialMode"`
 	CanResetDirectory bool      `json:"canResetDirectory"`
+	ShortcutIssues    Shortcuts `json:"shortcutIssues"`
 }
 
-// Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。
+// Preferences 返回已保存的偏好、目录状态和当前无法启用的快捷键。
 func (d *Desktop) Preferences() PreferenceView {
 	// 等待写入完成，避免刚打开的预配置面板读到一半的修改。
 	d.gate.Lock()
@@ -123,6 +125,7 @@ func (d *Desktop) Preferences() PreferenceView {
 		Preferences:       d.prefs.Preferences,
 		InitialMode:       mode,
 		CanResetDirectory: d.prefs.Directory != d.defaultDirectory,
+		ShortcutIssues:    d.shortcutIssues,
 	}
 }
 
