@@ -2,11 +2,13 @@
 
 Screen Cut 是一款轻量录屏工具，支持录制全屏、选区或单个窗口。录完后可以将选中的片段另存为 MP4，同时保留原片。
 
+**macOS 版仅支持 M 系列芯片（arm64）。** 录屏、保存和预览原片需要 macOS 14.4 或更高版本。剪切并导出片段需要 macOS 26.0 或更高版本。
+
 ## 快速开始
 
 先安装 Bun、Node.js 和 Go 1.27.5 或更高版本。
 
-- **macOS 14.4 及以上**需安装 Xcode（Swift 6）。
+- **macOS** 需安装 Xcode（Swift 6）并使用 arm64 版 Bun。
 - **Windows** 需安装 Rust（MSVC 工具链）、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。
 
 ```sh

@@ -3,6 +3,10 @@ import { join } from 'node:path'
 
 // 只将本机目标平台的 FFmpeg 和依赖包提供的许可文件交给 MyGo。
 const { platform, arch } = process
+if (platform === 'darwin' && arch !== 'arm64') {
+    throw new Error('macOS 版仅支持 M 系列芯片，请使用 arm64 版 Bun。')
+}
+
 const source = join('node_modules', '@seydx', `node-av-ffmpeg-lgpl-${platform}-${arch}`)
 const system = platform === 'win32' ? 'windows' : platform
 const cpu = arch === 'x64' ? 'amd64' : arch
