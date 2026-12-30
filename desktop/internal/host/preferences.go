@@ -13,19 +13,49 @@ import (
 	"screen-cut/internal/recording"
 )
 
-// Preferences 保存录制默认值、保存位置和完成后的动作。
-type Preferences struct {
-	AutoOpenEditor bool               `json:"autoOpenEditor"`
-	Recording      recording.Settings `json:"recording"`
-	Directory      string             `json:"directory"`
+// CompletionAction 指定原片保存成功后执行的操作。
+type CompletionAction string
+
+const (
+	saveOnly        CompletionAction = "saveOnly"
+	openEditor      CompletionAction = "openEditor"
+	revealInFolder  CompletionAction = "revealInFolder"
+	copyToClipboard CompletionAction = "copyToClipboard"
+)
+
+// valid 判断配置文件或设置窗口指定的操作是否受支持。
+func (action CompletionAction) valid() bool {
+	// 读取和写入共用同一组选项。
+	return action == saveOnly || action == openEditor || action == revealInFolder || action == copyToClipboard
 }
 
-// loadPreferences 为首次使用和旧配置补齐录屏目录与录制参数。
+// Preferences 保存录制默认值、保存位置和完成后的动作。
+type Preferences struct {
+	CompletionAction CompletionAction   `json:"completionAction"`
+	Recording        recording.Settings `json:"recording"`
+	Directory        string             `json:"directory"`
+}
+
+// loadPreferences 读取用户偏好并兼容旧版自动剪辑开关。
 func (d *Desktop) loadPreferences() {
 	// 配置文件不可用时使用默认值，单个字段异常时保留其他可读设置。
 	if data, err := os.ReadFile(d.settingsPath); err == nil {
-		_ = json.Unmarshal(data, &d.prefs)
+		var saved struct {
+			Preferences
+			AutoOpenEditor bool `json:"autoOpenEditor"`
+		}
+		_ = json.Unmarshal(data, &saved)
+		d.prefs = saved.Preferences
+
+		// 旧配置只在缺少新选项时生效，下次保存只写入新的操作。
+		if d.prefs.CompletionAction == "" && saved.AutoOpenEditor {
+			d.prefs.CompletionAction = openEditor
+		}
 	}
+	if !d.prefs.CompletionAction.valid() {
+		d.prefs.CompletionAction = saveOnly
+	}
+
 	// 只使用绝对路径，已选择的目录暂时不可用时保留设置并报告写入错误。
 	if !filepath.IsAbs(d.prefs.Directory) {
 		d.prefs.Directory = d.defaultDirectory
@@ -98,13 +128,18 @@ func (d *Desktop) ChangeSaveDirectory(ctx context.Context, reset bool) error {
 	return d.savePreferences(next)
 }
 
-// SetAutoOpenEditor 在写入成功后才更改本次进程的自动剪辑行为。
-func (d *Desktop) SetAutoOpenEditor(enabled bool) error {
+// SetCompletionAction 保存录制成功后要执行的操作。
+func (d *Desktop) SetCompletionAction(action CompletionAction) error {
+	// 拒绝无效操作，避免覆盖用户之前的选择。
+	if !action.valid() {
+		return errors.New("录制完成后的操作无效")
+	}
+
 	// 仅更新完成后的动作，保留最近保存的录制参数。
 	d.gate.Lock()
 	defer d.gate.Unlock()
 	next := d.prefs
-	next.AutoOpenEditor = enabled
+	next.CompletionAction = action
 	return d.savePreferences(next)
 }
 

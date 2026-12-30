@@ -166,22 +166,45 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 		go showIssue("录制未完成", view.Message)
 		return
 	}
-	if view.Original == nil || view.Original.SessionID != view.SessionID {
+	// 每次录制只处理一次成功提交的原片，取消或失败时跳过上一份录屏。
+	if !changed || view.Original == nil || view.Original.SessionID != view.SessionID {
 		return
 	}
 	d.gate.Lock()
 	closing := d.closing
-	autoEdit := d.prefs.AutoOpenEditor
+	action := d.prefs.CompletionAction
 	d.gate.Unlock()
 	if closing {
 		return
 	}
 
-	// 只有成功保存的本次原片才能触发自动剪辑，静默模式也保留异常提示。
-	if autoEdit {
+	// 剪辑窗口自行展示录制警告，文件校验和系统操作放到后台执行。
+	if action == openEditor {
 		d.showEditor()
-	} else if view.Warning != "" {
-		go showIssue("原片已保存", view.Warning)
+		return
+	}
+	go d.handleSavedRecording(view, action)
+}
+
+// handleSavedRecording 在不打开剪辑窗口时执行文件操作并报告异常。
+func (d *Desktop) handleSavedRecording(view recording.Snapshot, action CompletionAction) {
+	// 用本次原片的标识复用剪辑窗口的文件校验，避免误用其他录屏。
+	var err error
+	switch action {
+	case revealInFolder:
+		if err = d.Reveal(view.Original.ID); err != nil {
+			err = fmt.Errorf("无法在文件夹中显示录屏：%w", err)
+		}
+	case copyToClipboard:
+		err = d.CopyVideo(view.Original.ID)
+	}
+
+	// 文件操作失败不影响已保存的原片，录制警告一并提示。
+	if view.Warning != "" {
+		err = errors.Join(errors.New(view.Warning), err)
+	}
+	if err != nil {
+		showIssue("原片已保存", err.Error())
 	}
 }
 

@@ -2,6 +2,7 @@ export { Desktop as desktopApi, events } from './mygo'
 
 export type {
     Catalog,
+    CompletionAction,
     JobSnapshot,
     Original,
     PreferenceView,

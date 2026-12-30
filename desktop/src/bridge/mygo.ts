@@ -16,6 +16,9 @@ export interface Catalog {
   windows: Source[];
 }
 
+/** CompletionAction 指定原片保存成功后执行的操作。 */
+export type CompletionAction = "saveOnly" | "openEditor" | "revealInFolder" | "copyToClipboard";
+
 export interface JobSnapshot {
   sequence: number;
   jobId: string;
@@ -47,7 +50,7 @@ export interface OutputPlan {
 }
 
 export interface PreferenceView {
-  autoOpenEditor: boolean;
+  completionAction: CompletionAction;
   recording: Settings;
   directory: string;
   canResetDirectory: boolean;
@@ -145,8 +148,8 @@ export const Desktop = {
   reveal: bind<[string], void>("Desktop.Reveal", (id: string) => [id]),
   /** SelectDisplay 将预选面板移动到刚刚枚举的目标屏幕。 */
   selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
-  /** SetAutoOpenEditor 在写入成功后才更改本次进程的自动剪辑行为。 */
-  setAutoOpenEditor: bind<[boolean], void>("Desktop.SetAutoOpenEditor", (enabled: boolean) => [enabled]),
+  /** SetCompletionAction 保存录制成功后要执行的操作。 */
+  setCompletionAction: bind<[CompletionAction], void>("Desktop.SetCompletionAction", (action: CompletionAction) => [action]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */
   setRecordingDefaults: bind<[Settings], void>("Desktop.SetRecordingDefaults", (settings: Settings) => [settings]),
   /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */

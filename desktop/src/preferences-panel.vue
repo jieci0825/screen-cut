@@ -37,7 +37,7 @@ import SettingRow from './preferences/setting-row.vue'
 import ShortcutField from './preferences/shortcut-field.vue'
 import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPTIONS } from './recording-options'
 
-import type { PreferenceView, RecordingSettings, RecordingSnapshot } from './bridge'
+import type { CompletionAction, PreferenceView, RecordingSettings, RecordingSnapshot } from './bridge'
 
 const props = defineProps<{
     view: RecordingSnapshot
@@ -84,14 +84,17 @@ const SHORTCUTS = [
         icon: CircleStop,
     },
 ]
-const SAVE_ONLY = '仅保存原片'
-const OPEN_EDITOR = '打开剪辑窗口'
+const COMPLETION_ACTIONS: Record<CompletionAction, string> = {
+    saveOnly: '仅保存原片',
+    openEditor: '打开剪辑窗口',
+    revealInFolder: '在文件夹中显示',
+    copyToClipboard: '复制视频到剪贴板',
+}
 
 const active = shallowRef<(typeof SECTIONS)[number]>(SECTIONS[0])
 const settings = ref<PreferenceView>()
 const pending = ref(false)
 const issue = ref('')
-const afterRecording = ref(SAVE_ONLY)
 
 // 仍处于预览阶段的选项不写入录制偏好。
 const preview = reactive({
@@ -110,13 +113,7 @@ const effects = reactive({
     keyDuration: '1 秒',
     keySize: '中',
 })
-const completionHint = computed(() => {
-    // 新动作尚未生效，明确提示下一次录制实际采用的操作。
-    if (afterRecording.value === SAVE_ONLY || afterRecording.value === OPEN_EDITOR) {
-        return '所有操作都会保留原始录屏。'
-    }
-    return settings.value?.autoOpenEditor ? '仅供预览，录制后仍会打开剪辑窗口。' : '仅供预览，录制后仍只保存原片。'
-})
+
 const originalName = computed(() => props.view.original?.path.split(/[\\/]/).pop() || '暂无录屏')
 const originalInfo = computed(() => {
     // 只展示本次启动后最近保存的原片信息。
@@ -127,11 +124,10 @@ const originalInfo = computed(() => {
 
 /** 从宿主读取真实偏好，设置窗口本身不请求录屏权限。 */
 async function loadPreferences() {
-    // 沿用原来的自动剪辑偏好，避免打开设置时重置用户选择。
+    // 直接显示宿主读取到的偏好，避免打开设置时重置用户选择。
     issue.value = ''
     try {
         settings.value = await desktopApi.preferences()
-        afterRecording.value = settings.value.autoOpenEditor ? OPEN_EDITOR : SAVE_ONLY
     } catch (error) {
         issue.value = errorMessage(error)
     }
@@ -157,6 +153,12 @@ async function saveRecording(change: Partial<RecordingSettings>) {
     }
 }
 
+/** 判断通用设置控件返回的值是否为录制完成后的操作。 */
+function isCompletionAction(value: unknown): value is CompletionAction {
+    // 下拉菜单提交的是操作标识，中文标签只用于展示。
+    return typeof value === 'string' && Object.hasOwn(COMPLETION_ACTIONS, value)
+}
+
 /** 操作成功后再更新界面，避免写入失败时显示错误的偏好。 */
 async function perform(action: 'completion' | 'directory' | 'changeDirectory' | 'edit', value?: string | boolean) {
     // 目录、原片和偏好仍由宿主管理，等待上一次操作完成再提交。
@@ -172,14 +174,10 @@ async function perform(action: 'completion' | 'directory' | 'changeDirectory' | 
             settings.value = await desktopApi.preferences()
         } else if (action === 'edit') {
             await desktopApi.openEditor()
-        } else if (action === 'completion' && typeof value === 'string') {
-            // 只有原有的两项操作可以更改自动剪辑开关。
-            if (value === SAVE_ONLY || value === OPEN_EDITOR) {
-                const next = value === OPEN_EDITOR
-                if (settings.value.autoOpenEditor !== next) await desktopApi.setAutoOpenEditor(next)
-                settings.value.autoOpenEditor = next
-            }
-            afterRecording.value = value
+        } else if (action === 'completion' && isCompletionAction(value)) {
+            // 保存成功后才切换选中项，失败时继续显示之前的操作。
+            await desktopApi.setCompletionAction(value)
+            settings.value.completionAction = value
         }
     } catch (error) {
         issue.value = errorMessage(error)
@@ -369,11 +367,11 @@ onMounted(loadPreferences)
                 <h2>保存与通知</h2>
                 <div class="group">
                     <SettingRow
-                        :model-value="afterRecording"
+                        :model-value="settings.completionAction"
                         :icon="Scissors"
                         label="完成后的操作"
-                        :hint="completionHint"
-                        :options="[SAVE_ONLY, OPEN_EDITOR, '在文件夹中显示', '复制视频到剪贴板']"
+                        hint="所有操作都会保留原始录屏。"
+                        :options="COMPLETION_ACTIONS"
                         :disabled="pending"
                         @update:model-value="perform('completion', $event)"
                     />
