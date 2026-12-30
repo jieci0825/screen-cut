@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"path/filepath"
 	"time"
 
 	"screen-cut/internal/project"
@@ -66,6 +67,7 @@ type Snapshot struct {
 	StartupUs int64             `json:"startupUs"`
 	ElapsedUs int64             `json:"elapsedUs"`
 	Bytes     int64             `json:"bytes"`
+	LowSpace  bool              `json:"-"`
 	Frames    int               `json:"frames"`
 	Dropped   int               `json:"dropped"`
 	MaxGapUs  int64             `json:"maxGapUs"`
@@ -326,6 +328,7 @@ func (c *Controller) record(s *session, options StartOptions, directory string) 
 			s.clearTimer()
 			c.applyStats(stats)
 			c.view.State = Idle
+			c.view.LowSpace = false
 			if err != nil {
 				c.view.ErrorCode = code
 				c.view.Message = err.Error()
@@ -355,6 +358,11 @@ func (c *Controller) record(s *session, options StartOptions, directory string) 
 		return
 	}
 
+	// 容量查询可能等待外接盘响应，独立检查以免延迟暂停和停止。
+	if options.Files.WarnLowSpace {
+		go c.watchSpace(s, filepath.Dir(pending.Temp))
+	}
+
 	// 收尾始终在负责启动的任务中执行，不与原生初始化并发。
 	c.waitForStop(s, pending.Temp)
 	code = "finish"
@@ -374,6 +382,30 @@ func (c *Controller) record(s *session, options StartOptions, directory string) 
 	}
 	code = "commit"
 	original, err = pending.Commit(media, options.Settings.FrameRate, options.Settings.Resolution)
+}
+
+// watchSpace 只更新本次录制的托盘提醒，不影响录制状态和原片警告。
+func (c *Controller) watchSpace(s *session, directory string) {
+	// 用户确认低空间后继续录制时立即标注，此后每十秒复查一次。
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		if available, err := project.AvailableBytes(directory); err == nil {
+			low := available < project.LowSpaceBytes
+			c.queue <- func() {
+				// 丢弃已停止或过期的结果，空间恢复时同步清除提醒。
+				if c.current == s && c.view.CanStop() && c.view.LowSpace != low {
+					c.view.LowSpace = low
+					c.publish()
+				}
+			}
+		}
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // waitForStop 串行执行原生切换和停止命令，定期读取文件大小并检查首帧超时。

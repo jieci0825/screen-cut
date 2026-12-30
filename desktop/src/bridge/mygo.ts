@@ -33,6 +33,7 @@ export interface DisplaySource {
 
 export interface FileSettings {
   groupByDate: boolean;
+  warnLowSpace: boolean;
   prefix: string;
   dateSeparator: string;
   timeSeparator: string;

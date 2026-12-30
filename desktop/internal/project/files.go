@@ -7,9 +7,13 @@ import (
 	"unicode"
 )
 
-// FileSettings 保存用户的归档和原片命名偏好。
+// LowSpaceBytes 以文件管理器使用的十进制单位表示 2 GB。
+const LowSpaceBytes = 2_000_000_000
+
+// FileSettings 保存用户的归档、空间提醒和原片命名偏好。
 type FileSettings struct {
 	GroupByDate   bool   `json:"groupByDate"`
+	WarnLowSpace  bool   `json:"warnLowSpace"`
 	Prefix        string `json:"prefix"`
 	DateSeparator string `json:"dateSeparator"`
 	TimeSeparator string `json:"timeSeparator"`
@@ -19,6 +23,7 @@ type FileSettings struct {
 func DefaultFileSettings() FileSettings {
 	// 旧配置沿用原片原有的日期和时间格式。
 	return FileSettings{
+		WarnLowSpace:  true,
 		Prefix:        "Screen Cut",
 		DateSeparator: "-",
 		TimeSeparator: ".",

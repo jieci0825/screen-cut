@@ -106,9 +106,6 @@ const pending = ref(false)
 const issue = ref('')
 
 // 仍处于预览阶段的选项不写入录制偏好。
-const preview = reactive({
-    warnLowSpace: true,
-})
 const effects = reactive({
     clickEffect: '无',
     pointerSize: '100%',
@@ -463,9 +460,12 @@ onMounted(loadPreferences)
                         @update:model-value="saveFiles({ groupByDate: $event === true })"
                     />
                     <SettingRow
-                        v-model="preview.warnLowSpace"
+                        :model-value="settings.files.warnLowSpace"
                         :icon="HardDrive"
                         label="磁盘空间不足提醒"
+                        hint="低于 2 GB 时，录制或导出前弹窗，录制中在菜单栏或托盘提醒。"
+                        :disabled="pending"
+                        @update:model-value="saveFiles({ warnLowSpace: $event === true })"
                     />
                 </div>
 

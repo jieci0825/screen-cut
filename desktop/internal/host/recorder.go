@@ -256,9 +256,17 @@ func (d *Desktop) Start(ctx context.Context, options recording.StartOptions) err
 
 	prefs := d.Preferences()
 	options.Files = prefs.Files
+	if options.Files.WarnLowSpace {
+		directory := options.Files.Directory(prefs.Directory, time.Now())
+		var ok bool
+		ok, err = confirmSpace(waiting, nil, directory, "录制")
+		if !ok {
+			cancel()
+		}
+	}
 
 	// 授权弹窗和等待都在预选阶段完成，期间不占用主线程或应用锁。
-	if options.ShowKeys || options.Microphone {
+	if waiting.Err() == nil && (options.ShowKeys || options.Microphone) {
 		err = d.native.PrepareAccess(waiting, options.ShowKeys, options.Microphone)
 	}
 	if err == nil && options.Settings.CountdownSeconds > 0 && waiting.Err() == nil {

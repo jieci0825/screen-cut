@@ -69,6 +69,15 @@ func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
 		}
 		items = append(items, item)
 	}
+
+	// 空间提醒独立于录制状态，始终排在操作之前。
+	if view.LowSpace {
+		items = append(items, &mygo.MenuItem{
+			ID:       "low-space",
+			Label:    "磁盘可用空间不足 2 GB",
+			Disabled: true,
+		})
+	}
 	switch view.State {
 	case recording.Idle:
 		addAction(showRecorder, &mygo.MenuItem{
@@ -145,14 +154,15 @@ func trayTime(seconds int64) string {
 
 // updateTray 只在主线程更新菜单，独立于任何 WebView 的生命周期。
 func (d *Desktop) updateTray(view recording.Snapshot) {
-	// 异步进度可能迟到。菜单仅在状态切换时重建，计时取写入器时钟。
+	// 异步进度可能迟到。仅在状态或空间提醒改变时重建菜单。
 	previous := d.lastView
 	if view.Sequence <= previous.Sequence {
 		return
 	}
 	d.lastView = view
 	changed := view.State != previous.State || view.SessionID != previous.SessionID
-	if changed {
+	spaceChanged := view.LowSpace != previous.LowSpace
+	if changed || spaceChanged {
 		d.tray.SetMenu(d.menu(view))
 
 		// 首帧写入后才记住录制选择并提示开始，暂停后继续不会重复触发。
@@ -172,7 +182,7 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 			_ = d.tray.SetIcon(recordingIcon, false)
 		}
 		seconds := view.ElapsedUs / 1_000_000
-		if changed || seconds != previous.ElapsedUs/1_000_000 {
+		if changed || spaceChanged || seconds != previous.ElapsedUs/1_000_000 {
 			elapsed := trayTime(seconds)
 			// 暂停时在菜单栏直接标明状态，托盘提示也显示冻结的时长。
 			title, status := elapsed, "正在录制"
@@ -182,6 +192,11 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 				title = status + " " + elapsed
 			case recording.Finishing:
 				status = "正在停止"
+			}
+			// macOS 直接标在计时旁，Windows 在托盘提示和菜单中显示。
+			if view.LowSpace {
+				title = "空间不足 " + title
+				status = "磁盘空间不足 · " + status
 			}
 			d.tray.SetTitle(" " + title)
 			if limit := view.Options.Settings.DurationSeconds; limit > 0 {

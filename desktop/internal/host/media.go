@@ -85,6 +85,14 @@ func (d *Desktop) ExportClip(ctx context.Context, projectID string, selection ti
 		return nil, err
 	}
 
+	// 单次导出可能选在另一块磁盘，按实际目标检查，取消时不创建任务。
+	if d.Preferences().Files.WarnLowSpace {
+		ok, err := confirmSpace(ctx, mygo.CallerWindow(ctx), directory, "导出")
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+
 	// 对话框打开期间宿主可能已收到退出命令或切换原片。
 	d.gate.Lock()
 	defer d.gate.Unlock()
