@@ -91,7 +91,7 @@ func (d *Desktop) loadPreferences() {
 		d.prefs.CompletionAction = openEditor
 	}
 	if !d.prefs.CompletionAction.valid() {
-		d.prefs.CompletionAction = saveOnly
+		d.prefs.CompletionAction = revealInFolder
 	}
 
 	// 只使用绝对路径，已选择的目录暂时不可用时保留设置并报告写入错误。
