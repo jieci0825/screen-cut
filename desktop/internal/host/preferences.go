@@ -29,18 +29,49 @@ func (action CompletionAction) valid() bool {
 	return action == saveOnly || action == openEditor || action == revealInFolder || action == copyToClipboard
 }
 
+// RecordingDefaults 在单次录制参数之外保存面板的默认方式和选区偏好。
+type RecordingDefaults struct {
+	recording.Settings
+	DefaultMode    string `json:"defaultMode"`
+	RememberRegion bool   `json:"rememberRegion"`
+}
+
+// normalized 为旧配置补齐录制方式，并沿用单次录制的参数校验。
+func (s RecordingDefaults) normalized() RecordingDefaults {
+	// 「沿用上次」只用于预选，开始录制仍需指定具体方式。
+	switch s.DefaultMode {
+	case "display", "region", "window", "last":
+	default:
+		s.DefaultMode = "display"
+	}
+	s.Settings = s.Settings.Normalized()
+	return s
+}
+
 // Preferences 保存提示音、录制默认值、保存位置和完成后的动作。
 type Preferences struct {
-	PlaySound        bool               `json:"playSound"`
-	CompletionAction CompletionAction   `json:"completionAction"`
-	Recording        recording.Settings `json:"recording"`
-	Directory        string             `json:"directory"`
+	PlaySound        bool                   `json:"playSound"`
+	CompletionAction CompletionAction       `json:"completionAction"`
+	Recording        RecordingDefaults      `json:"recording"`
+	Directory        string                 `json:"directory"`
+}
+
+// preferencesFile 将录制历史保留在宿主，避免把显示器系统标识传给页面。
+type preferencesFile struct {
+	Preferences
+	LastMode   string      `json:"lastMode,omitempty"`
+	LastRegion savedRegion `json:"lastRegion,omitzero"`
+}
+
+type savedRegion struct {
+	DisplayID int64            `json:"displayId"`
+	Region    recording.Region `json:"region"`
 }
 
 // loadPreferences 读取用户偏好并兼容旧版自动剪辑开关。
 func (d *Desktop) loadPreferences() {
 	var saved struct {
-		Preferences
+		preferencesFile
 		AutoOpenEditor bool `json:"autoOpenEditor"`
 	}
 	// 首次使用和旧配置默认开启提示音，用户显式关闭时保留 false。
@@ -48,7 +79,7 @@ func (d *Desktop) loadPreferences() {
 	if data, err := os.ReadFile(d.settingsPath); err == nil {
 		_ = json.Unmarshal(data, &saved)
 	}
-	d.prefs = saved.Preferences
+	d.prefs = saved.preferencesFile
 
 	// 旧配置只在缺少新选项时生效，下次保存只写入新的操作。
 	if d.prefs.CompletionAction == "" && saved.AutoOpenEditor {
@@ -62,12 +93,16 @@ func (d *Desktop) loadPreferences() {
 	if !filepath.IsAbs(d.prefs.Directory) {
 		d.prefs.Directory = d.defaultDirectory
 	}
-	d.prefs.Recording = d.prefs.Recording.Normalized()
+	d.prefs.Recording = d.prefs.Recording.normalized()
+	if !d.prefs.Recording.RememberRegion {
+		d.prefs.LastRegion = savedRegion{}
+	}
 }
 
 type PreferenceView struct {
 	Preferences
-	CanResetDirectory bool `json:"canResetDirectory"`
+	InitialMode       string    `json:"initialMode"`
+	CanResetDirectory bool      `json:"canResetDirectory"`
 }
 
 // Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。
@@ -75,8 +110,18 @@ func (d *Desktop) Preferences() PreferenceView {
 	// 等待写入完成，避免刚打开的预配置面板读到一半的修改。
 	d.gate.Lock()
 	defer d.gate.Unlock()
+
+	// 预选时解析「沿用上次」，首次使用或历史记录无效时默认全屏。
+	mode := d.prefs.Recording.DefaultMode
+	if mode == "last" {
+		mode = d.prefs.LastMode
+		if mode != "region" && mode != "window" {
+			mode = "display"
+		}
+	}
 	return PreferenceView{
-		Preferences:       d.prefs,
+		Preferences:       d.prefs.Preferences,
+		InitialMode:       mode,
 		CanResetDirectory: d.prefs.Directory != d.defaultDirectory,
 	}
 }
@@ -156,20 +201,45 @@ func (d *Desktop) SetCompletionAction(action CompletionAction) error {
 }
 
 // SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。
-func (d *Desktop) SetRecordingDefaults(settings recording.Settings) error {
+func (d *Desktop) SetRecordingDefaults(settings RecordingDefaults) error {
 	// 非法值应由界面提示用户修改，不能静默改成其他档位。
-	if settings != settings.Normalized() {
-		return errors.New("录制参数无效，请检查时长、帧率和画质")
+	if settings != settings.normalized() {
+		return errors.New("录制参数无效，请检查录制方式、时长、帧率和画质")
 	}
 	d.gate.Lock()
 	defer d.gate.Unlock()
 	next := d.prefs
 	next.Recording = settings
+	// 关闭时一并清除坐标，再开启时从下一次选区录制开始记忆。
+	if !settings.RememberRegion {
+		next.LastRegion = savedRegion{}
+	}
+	return d.savePreferences(next)
+}
+
+// rememberRecording 在首帧写入后记录本次方式，其他录制方式保留上次选区。
+func (d *Desktop) rememberRecording(options recording.StartOptions) error {
+	// 显示器标识取自宿主，本次枚举的临时来源 ID 不能跨面板使用。
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	next := d.prefs
+	next.LastMode = options.Mode
+	if options.Mode == "region" && next.Recording.RememberRegion {
+		next.LastRegion = savedRegion{
+			DisplayID: d.display.ID,
+			Region:    options.Region,
+		}
+	}
+
+	// 重复使用同一方式和范围时跳过磁盘写入。
+	if next.LastMode == d.prefs.LastMode && next.LastRegion == d.prefs.LastRegion {
+		return nil
+	}
 	return d.savePreferences(next)
 }
 
 // savePreferences 在持有 gate 时写入完整快照，失败时继续使用旧偏好。
-func (d *Desktop) savePreferences(next Preferences) error {
+func (d *Desktop) savePreferences(next preferencesFile) error {
 	// 先把用户目录和本次完整配置准备好。
 	if err := os.MkdirAll(filepath.Dir(d.settingsPath), 0o700); err != nil {
 		return err

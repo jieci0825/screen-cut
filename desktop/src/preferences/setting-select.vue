@@ -178,6 +178,10 @@ watch(
     font-weight: 400;
 }
 
+.dropdown {
+    width: var(--setting-dropdown-width, 154px);
+}
+
 button,
 .option {
     display: flex;

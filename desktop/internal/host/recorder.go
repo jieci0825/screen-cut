@@ -15,6 +15,12 @@ import (
 
 var countdownChanged = mygo.NewEvent[int]("countdown:changed")
 
+// DisplaySource 只在原显示器上提供可恢复的选区。
+type DisplaySource struct {
+	capture.Source
+	LastRegion *recording.Region `json:"lastRegion"`
+}
+
 // Catalog 的所有来源都用临时 ID，显示器的系统句柄不进入页面。
 type Catalog struct {
 	Granted       bool             `json:"granted"`
@@ -23,7 +29,7 @@ type Catalog struct {
 	MaxEdge       int              `json:"maxEdge"`
 	MaxPixels     int              `json:"maxPixels"`
 	DisplayID     string           `json:"displayId"`
-	Displays      []capture.Source `json:"displays"`
+	Displays      []DisplaySource  `json:"displays"`
 	Windows       []capture.Source `json:"windows"`
 }
 
@@ -150,9 +156,17 @@ func (d *Desktop) Sources(ctx context.Context) (Catalog, error) {
 			err = errors.New("预选面板已关闭")
 			return
 		}
+		// 每次枚举都重新匹配显示器，分辨率改变后越界的选区需要重新框选。
 		d.catalog = native
+		d.gate.Lock()
+		last := d.prefs.LastRegion
+		d.gate.Unlock()
 		for _, display := range native.Displays {
-			result.Displays = append(result.Displays, display.Source)
+			screen := DisplaySource{Source: display.Source}
+			if last.DisplayID == display.SystemID && validRegion(last.Region, display.Source) {
+				screen.LastRegion = &last.Region
+			}
+			result.Displays = append(result.Displays, screen)
 			if display.SystemID == d.display.ID {
 				result.DisplayID = display.Source.ID
 			}
@@ -343,6 +357,13 @@ func (d *Desktop) beginRecording(options recording.StartOptions) error {
 	return nil
 }
 
+// validRegion 为恢复选区和开始录制共用同一套尺寸与边界限制。
+func validRegion(r recording.Region, screen capture.Source) bool {
+	// 采用减法检查右下角，避免极大坐标相加溢出。
+	return r.X >= 0 && r.Y >= 0 && r.Width >= 32 && r.Height >= 32 &&
+		r.X <= screen.Width-r.Width && r.Y <= screen.Height-r.Height
+}
+
 // sourceName 核对来源与模式，不以全屏代替无效选区或已经关闭的窗口。
 func (d *Desktop) sourceName(options recording.StartOptions) (string, error) {
 	// 不支持的录制选项必须在采集之前拒绝。
@@ -364,7 +385,7 @@ func (d *Desktop) sourceName(options recording.StartOptions) (string, error) {
 		return "", errors.New("窗口列表已更新，请重新选择")
 	}
 
-	// 校验显示器引用和选区边界，减法比较避免极大坐标相加溢出。
+	// 校验显示器引用和选区边界。
 	for _, display := range d.catalog.Displays {
 		screen := display.Source
 		if screen.ID != options.SourceID || display.SystemID != d.display.ID || !d.displayAvailable() {
@@ -375,8 +396,7 @@ func (d *Desktop) sourceName(options recording.StartOptions) (string, error) {
 			return "全屏 · " + screen.Name, nil
 		case "region":
 			r := options.Region
-			if r.X < 0 || r.Y < 0 || r.Width < 32 || r.Height < 32 ||
-				r.X > screen.Width-r.Width || r.Y > screen.Height-r.Height {
+			if !validRegion(r, screen) {
 				return "", errors.New("请在屏幕内选择至少 32 × 32 的区域")
 			}
 			return fmt.Sprintf("选区 · %s · %d × %d", screen.Name, r.Width, r.Height), nil

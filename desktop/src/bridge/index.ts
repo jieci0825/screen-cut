@@ -7,6 +7,7 @@ export type {
     Original,
     PreferenceView,
     Range as ClipRange,
+    RecordingDefaults,
     Region,
     Settings as RecordingSettings,
     Snapshot as RecordingSnapshot,

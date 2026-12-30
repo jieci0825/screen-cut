@@ -35,7 +35,11 @@ import SettingRow from './preferences/setting-row.vue'
 import ShortcutField from './preferences/shortcut-field.vue'
 import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPTIONS } from './recording-options'
 
-import type { CompletionAction, PreferenceView, RecordingSettings } from './bridge'
+import type {
+    CompletionAction,
+    PreferenceView,
+    RecordingDefaults,
+} from './bridge'
 
 const SECTIONS = [
     {
@@ -78,6 +82,12 @@ const SHORTCUTS = [
         icon: CircleStop,
     },
 ]
+const DEFAULT_MODE_OPTIONS = {
+    display: '全屏',
+    region: '选区',
+    window: '窗口',
+    last: '沿用上次',
+}
 const COMPLETION_ACTIONS: Record<CompletionAction, string> = {
     saveOnly: '仅保存原片',
     openEditor: '打开剪辑窗口',
@@ -92,8 +102,6 @@ const issue = ref('')
 
 // 仍处于预览阶段的选项不写入录制偏好。
 const preview = reactive({
-    mode: '全屏',
-    rememberRegion: false,
     groupByDate: false,
     warnLowSpace: true,
 })
@@ -135,20 +143,22 @@ async function savePlaySound(enabled: unknown) {
     }
 }
 
-/** 按已保存的值合并本次修改，保存失败时让控件继续展示原值。 */
-async function saveRecording(change: Partial<RecordingSettings>) {
-    // 只提交录制默认值，其他偏好和正在进行的录制都不受影响。
+/** 按已保存的值合并本次修改，写入失败时恢复原来的开关和选项。 */
+async function saveRecording(change: Partial<RecordingDefaults>) {
+    // 开关会在点击时立即切换，保留修改前的值用于回退。
     if (!settings.value || pending.value) return
+    const previous = settings.value.recording
     const next = {
-        ...settings.value.recording,
+        ...previous,
         ...change,
     }
+    settings.value.recording = next
     issue.value = ''
     pending.value = true
     try {
         await desktopApi.setRecordingDefaults(next)
-        settings.value.recording = next
     } catch (error) {
+        settings.value.recording = previous
         issue.value = errorMessage(error)
     } finally {
         pending.value = false
@@ -251,17 +261,21 @@ onMounted(loadPreferences)
                 <h2>开始录制</h2>
                 <div class="group">
                     <SettingRow
-                        v-model="preview.mode"
+                        :model-value="settings.recording.defaultMode"
                         :icon="Monitor"
                         label="默认录制方式"
                         hint="打开录制面板时预选的录制方式。"
-                        :options="['全屏', '选区', '窗口', '沿用上次']"
+                        :options="DEFAULT_MODE_OPTIONS"
+                        :disabled="pending"
+                        @update:model-value="saveRecording({ defaultMode: String($event) })"
                     />
                     <SettingRow
-                        v-model="preview.rememberRegion"
+                        :model-value="settings.recording.rememberRegion"
                         :icon="Frame"
                         label="记住上次录制区域"
-                        hint="下次录制选区时，恢复上次的位置和尺寸。"
+                        hint="下次在同一显示器上录制选区时，恢复上次的位置和尺寸。"
+                        :disabled="pending"
+                        @update:model-value="saveRecording({ rememberRegion: $event === true })"
                     />
                     <SettingRow
                         :model-value="String(settings.recording.countdownSeconds)"
@@ -512,6 +526,7 @@ section {
 
 .recording-settings {
     --setting-padding-block: 6px;
+    --setting-dropdown-width: 116px;
 }
 
 h2 {

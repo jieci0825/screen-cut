@@ -12,12 +12,24 @@ export interface Catalog {
   maxEdge: number;
   maxPixels: number;
   displayId: string;
-  displays: Source[];
+  displays: DisplaySource[];
   windows: Source[];
 }
 
 /** CompletionAction 指定原片保存成功后执行的操作。 */
 export type CompletionAction = "saveOnly" | "openEditor" | "revealInFolder" | "copyToClipboard";
+
+/** DisplaySource 只在原显示器上提供可恢复的选区。 */
+export interface DisplaySource {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  lastRegion: Region | null;
+}
 
 export interface JobSnapshot {
   sequence: number;
@@ -52,14 +64,25 @@ export interface OutputPlan {
 export interface PreferenceView {
   playSound: boolean;
   completionAction: CompletionAction;
-  recording: Settings;
+  recording: RecordingDefaults;
   directory: string;
+  initialMode: string;
   canResetDirectory: boolean;
 }
 
 export interface Range {
   startUs: number;
   endUs: number;
+}
+
+/** RecordingDefaults 在单次录制参数之外保存面板的默认方式和选区偏好。 */
+export interface RecordingDefaults {
+  durationSeconds: number;
+  countdownSeconds: number;
+  frameRate: number;
+  resolution: string;
+  defaultMode: string;
+  rememberRegion: boolean;
 }
 
 export interface Region {
@@ -152,7 +175,7 @@ export const Desktop = {
   /** SetPlaySound 保存开始和停止录制时的提示音开关。 */
   setPlaySound: bind<[boolean], void>("Desktop.SetPlaySound", (enabled: boolean) => [enabled]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */
-  setRecordingDefaults: bind<[Settings], void>("Desktop.SetRecordingDefaults", (settings: Settings) => [settings]),
+  setRecordingDefaults: bind<[RecordingDefaults], void>("Desktop.SetRecordingDefaults", (settings: RecordingDefaults) => [settings]),
   /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */
   sources: bind<[], Catalog>("Desktop.Sources", () => []),
   /** Start 固定本次选项，授权和倒计时完成后才创建录制会话。 */

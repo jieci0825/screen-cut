@@ -126,10 +126,6 @@ function confirmDuration() {
 </template>
 
 <style scoped>
-.dropdown {
-    width: 154px;
-}
-
 dialog {
     max-width: calc(100vw - 24px);
     padding: 20px;

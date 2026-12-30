@@ -131,11 +131,16 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 	if changed {
 		d.tray.SetMenu(d.menu(view))
 
-		// 首帧写入后才提示开始。启动快照迟到时用会话标识区分新录制和暂停后继续。
+		// 首帧写入后才记住录制选择并提示开始，暂停后继续不会重复触发。
 		started := view.State == recording.Recording &&
 			(previous.State == recording.Starting || previous.SessionID != view.SessionID)
-		if started && d.Preferences().PlaySound {
-			recordingStartSound.Play()
+		if started {
+			if d.Preferences().PlaySound {
+				recordingStartSound.Play()
+			}
+			if err := d.rememberRecording(view.Options); err != nil {
+				go showIssue("无法记住本次录制设置", err.Error())
+			}
 		}
 	}
 	if view.State != recording.Idle {

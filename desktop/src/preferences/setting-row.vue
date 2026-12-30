@@ -170,8 +170,4 @@ small {
     background: light-dark(white, #515968);
     box-shadow: 0 1px 3px rgb(0 0 0 / 15%);
 }
-
-.dropdown {
-    width: 154px;
-}
 </style>

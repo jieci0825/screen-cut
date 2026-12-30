@@ -30,7 +30,7 @@ type Desktop struct {
 	gate             sync.Mutex
 	closing          bool
 	settingsPath     string
-	prefs            Preferences
+	prefs            preferencesFile
 
 	// 窗口、菜单和当前预选只在主线程访问。
 	tray            *mygo.Tray

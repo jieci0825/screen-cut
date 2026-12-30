@@ -85,8 +85,8 @@ let offset: Pick<Region, 'x' | 'y'> | undefined
 let unsubscribe: (() => void) | undefined
 
 const { options, switches } = useCaptureOptions(catalog)
-const screen = computed(() => catalog.value?.displays.find((item) => item.id === displayId.value))
-const selected = computed(() => catalog.value?.windows.find((item) => item.id === windowId.value))
+const screen = computed(() => catalog.value?.displays?.find((item) => item.id === displayId.value))
+const selected = computed(() => catalog.value?.windows?.find((item) => item.id === windowId.value))
 const target = computed(() => (mode.value === 'window' ? selected.value : screen.value))
 const output = computed(() => {
     // 预估尺寸只用于开录前校验，画质选项始终显示中文档位。
@@ -111,25 +111,37 @@ const canStart = computed(() => {
     return !!output.value && !output.value.exceedsLimit
 })
 
-/** 读取可用来源，刷新后必须重新选择窗口或区域。 */
+/** 读取可用来源，只在首次打开时应用默认录制方式。 */
 async function refresh(requestAccess = false) {
     // 只在用户主动授权时调用系统权限入口。
     if (loading.value || pending.value) return
     loading.value = true
     issue.value = ''
     try {
-        // 每扇面板独立复制一次。刷新来源、切换模式和重新授权都不覆盖临时修改。
+        // 仅复制本次可调整的参数，刷新来源和重新授权都保留当前模式。
         if (!settings.value) {
-            defaults.value = (await desktopApi.preferences()).recording
-            settings.value = { ...defaults.value }
+            const { recording, initialMode } = await desktopApi.preferences()
+            mode.value = MODES.find((item) => item.id === initialMode)?.id ?? 'display'
+            defaults.value = recording
+            settings.value = {
+                durationSeconds: recording.durationSeconds,
+                countdownSeconds: recording.countdownSeconds,
+                frameRate: recording.frameRate,
+                resolution: recording.resolution,
+            }
         }
         if (requestAccess) await desktopApi.requestAccess()
         const next = await desktopApi.sources()
         catalog.value = next
         displayId.value = next.displayId
+        // 窗口引用每次枚举都会改变。同屏刷新时优先保留用户刚调整的选区。
         windowId.value = ''
-        region.value = undefined
-        if (next.granted && !screen.value) issue.value = '未找到当前显示器，请重新打开录制面板。'
+        if (screen.value) {
+            region.value ??= screen.value.lastRegion ?? undefined
+        } else {
+            region.value = undefined
+            if (next.granted) issue.value = '未找到当前显示器，请重新打开录制面板。'
+        }
     } catch (error) {
         catalog.value = undefined
         issue.value = errorMessage(error)
@@ -147,7 +159,7 @@ async function switchDisplay(id: string) {
     try {
         await desktopApi.selectDisplay(id)
         displayId.value = id
-        region.value = undefined
+        region.value = screen.value?.lastRegion ?? undefined
         windowId.value = ''
         resetPosition()
     } catch (error) {
