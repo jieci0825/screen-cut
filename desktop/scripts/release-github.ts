@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { openAsBlob, readFileSync } from 'node:fs'
 
 import { isNewVersion } from './release-notes'
+import { printUploadComplete, printUploadStart, trackUpload } from './release-progress'
 
 export const REPOSITORY = 'jieci0825/screen-cut'
 export const OUTPUT = 'build/darwin-arm64'
@@ -48,26 +49,27 @@ function githubToken() {
 }
 
 /** 向 GitHub 发送仓库请求，附件按原始字节上传，其他请求使用 JSON。 */
-async function github<T>(
-    path: string,
-    method = 'GET',
-    data?: Record<string, unknown> | Uint8Array<ArrayBuffer>,
-): Promise<T> {
+async function github<T>(path: string, method = 'GET', data?: Record<string, unknown> | Blob): Promise<T> {
     // 认证信息只发往固定的 GitHub 主机，不跟随外部重定向。
     token ??= githubToken()
-    const binary = data instanceof Uint8Array
+    const binary = data instanceof Blob
     const host = binary ? 'uploads.github.com' : 'api.github.com'
+    const headers = new Headers({
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/vnd.github+json',
+        'Content-Type': binary ? 'application/octet-stream' : 'application/json',
+        'User-Agent': 'screen-cut-release',
+    })
+
+    // 流式请求显式提供附件长度，普通 API 请求仍由 fetch 计算长度。
+    if (binary) headers.set('Content-Length', String(data.size))
+    const upload = binary ? trackUpload(data) : undefined
     const response = await fetch(`https://${host}/repos/${path}`, {
         method,
-        headers: {
-            'Authorization': `Bearer ${token}`,
-            'Accept': 'application/vnd.github+json',
-            'Content-Type': binary ? 'application/octet-stream' : 'application/json',
-            'User-Agent': 'screen-cut-release',
-        },
-        body: binary ? data : JSON.stringify(data),
+        headers,
+        body: upload?.body ?? JSON.stringify(data),
         redirect: 'error',
-    })
+    }).finally(upload?.stop)
 
     // 发生错误时只输出接口和服务端的提示，避免泄露请求头。
     if (!response.ok) {
@@ -169,14 +171,18 @@ export async function publish(
     const endpoint = `${RELEASES}/${release.id}`
     for (const [name, digest] of Object.entries(files)) {
         let asset = release.assets.find(item => item.name === name)
-        if (!asset && release.draft) {
-            console.log(`正在上传 ${name}`)
-            const bytes = readFileSync(`${OUTPUT}/${name}`)
-            asset = await github<Asset>(`${endpoint}/assets?name=${encodeURIComponent(name)}`, 'POST', bytes)
+        const file = !asset && release.draft ? await openAsBlob(`${OUTPUT}/${name}`) : undefined
+        const started = performance.now()
+        if (file) {
+            printUploadStart(name)
+            asset = await github<Asset>(`${endpoint}/assets?name=${encodeURIComponent(name)}`, 'POST', file)
         }
         if (asset?.state !== 'uploaded' || asset.digest !== digest) {
             throw new Error(`${tag} 的附件 ${name} 不完整或校验失败，已停止发布，请检查 GitHub Release。`)
         }
+
+        // 只有本次实际上传且通过校验的附件才显示平均速度。
+        if (file) printUploadComplete(file.size, performance.now() - started)
     }
 
     // 公开前再次核对完整草稿，避免上传期间被其他编辑改动。
