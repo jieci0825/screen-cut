@@ -36,6 +36,7 @@ type StartOptions struct {
 	SystemAudio bool     `json:"systemAudio"`
 	Microphone  bool     `json:"microphone"`
 	Settings    Settings `json:"settings"`
+	Files   project.FileSettings `json:"-"`
 }
 
 type Stats struct {
@@ -316,7 +317,7 @@ func (c *Controller) record(s *session, options StartOptions, directory string) 
 	var stats Stats
 	var original *project.Original
 	code := "storage"
-	pending, err := c.store.Reserve(s.id, directory)
+	pending, err := c.store.Reserve(s.id, directory, options.Files, s.started)
 	defer func() {
 		if err != nil && pending != nil {
 			err = pending.Abort(err)

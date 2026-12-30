@@ -254,6 +254,9 @@ func (d *Desktop) Start(ctx context.Context, options recording.StartOptions) err
 		return err
 	}
 
+	prefs := d.Preferences()
+	options.Files = prefs.Files
+
 	// 授权弹窗和等待都在预选阶段完成，期间不占用主线程或应用锁。
 	if options.ShowKeys || options.Microphone {
 		err = d.native.PrepareAccess(waiting, options.ShowKeys, options.Microphone)
@@ -269,7 +272,7 @@ func (d *Desktop) Start(ctx context.Context, options recording.StartOptions) err
 		}
 		d.cancelCountdown = nil
 		if waiting.Err() == nil && err == nil {
-			err = d.beginRecording(options)
+			err = d.beginRecording(options, prefs.Directory)
 			if err == nil {
 				return
 			}
@@ -332,7 +335,7 @@ func (d *Desktop) CancelCountdown(ctx context.Context) {
 }
 
 // beginRecording 在主线程复核预选，移除浮层后由后台会话接管。
-func (d *Desktop) beginRecording(options recording.StartOptions) error {
+func (d *Desktop) beginRecording(options recording.StartOptions, directory string) error {
 	// 倒计时期间屏幕和导出状态都可能改变。
 	name, err := d.sourceName(options)
 	if err != nil {
@@ -344,8 +347,7 @@ func (d *Desktop) beginRecording(options recording.StartOptions) error {
 		return errors.New("请等待当前任务结束")
 	}
 	d.recorder.Hide()
-	// 将保存位置固定到本次会话，录制途中更改目录只影响后续录制。
-	if _, err = d.sessions.Start(options, name, d.prefs.Directory); err != nil {
+	if _, err = d.sessions.Start(options, name, directory); err != nil {
 		return err
 	}
 

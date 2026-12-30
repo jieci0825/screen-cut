@@ -31,6 +31,13 @@ export interface DisplaySource {
   lastRegion: Region | null;
 }
 
+export interface FileSettings {
+  groupByDate: boolean;
+  prefix: string;
+  dateSeparator: string;
+  timeSeparator: string;
+}
+
 export interface JobSnapshot {
   sequence: number;
   jobId: string;
@@ -67,6 +74,7 @@ export interface PreferenceView {
   completionAction: CompletionAction;
   recording: RecordingDefaults;
   directory: string;
+  files: FileSettings;
   initialMode: string;
   canResetDirectory: boolean;
   shortcutIssues: Shortcuts;
@@ -186,6 +194,8 @@ export const Desktop = {
   selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
   /** SetCompletionAction 保存录制成功后要执行的操作。 */
   setCompletionAction: bind<[CompletionAction], void>("Desktop.SetCompletionAction", (action: CompletionAction) => [action]),
+  /** SetFileSettings 保存文件管理偏好，根目录只能通过系统选择器修改。 */
+  setFileSettings: bind<[FileSettings], void>("Desktop.SetFileSettings", (files: FileSettings) => [files]),
   /** SetPlaySound 保存开始和停止录制时的提示音开关。 */
   setPlaySound: bind<[boolean], void>("Desktop.SetPlaySound", (enabled: boolean) => [enabled]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */

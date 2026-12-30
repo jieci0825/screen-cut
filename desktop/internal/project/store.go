@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -51,8 +52,9 @@ type Pending struct {
 }
 
 // Reserve 在首次写入前为这次录制单独建立工程。
-func (s Store) Reserve(sessionID, directory string) (*Pending, error) {
-	// 视频写入本次录制选定的目录，工程记录保留在应用数据目录。
+func (s Store) Reserve(sessionID, root string, files FileSettings, started time.Time) (*Pending, error) {
+	// 目录和文件名使用同一个开始时间，跨午夜录制也归入开始当天。
+	directory := files.Directory(root, started)
 	for _, dir := range []string{directory, s.Projects} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
@@ -64,14 +66,13 @@ func (s Store) Reserve(sessionID, directory string) (*Pending, error) {
 		return nil, err
 	}
 
-	// AVAssetWriter 要求输出路径尚不存在，随机文件名与最终路径位于同一卷。
-	name := "Screen Cut " + time.Now().Format("2006-01-02 15.04.05") + "-" + id[:8] + ".mp4"
+	// 临时文件使用独立随机名，与原片放在同一目录以便原子提交。
 	p := &Pending{
 		Version:   1,
 		SessionID: sessionID,
 		ProjectID: id,
 		Temp:      filepath.Join(directory, "."+id+".recording.mp4"),
-		Target:    filepath.Join(directory, name),
+		Target:    filepath.Join(directory, files.filename(started)),
 		manifest:  filepath.Join(dir, "project.json"),
 	}
 	if err := p.save(); err != nil {
@@ -112,8 +113,21 @@ func (p *Pending) Commit(media Media, frameRate int, resolution string) (*Origin
 	if !info.Mode().IsRegular() || info.Size() == 0 || media.DurationUs <= 0 || media.Width <= 0 || media.Height <= 0 {
 		return nil, errors.New("录屏没有可读取的视频轨")
 	}
-	if err := Publish(p.Temp, p.Target); err != nil {
-		return nil, err
+	// 由独占改名判断重名，避免检查之后有其他程序抢先创建同名文件。
+	base := strings.TrimSuffix(p.Target, ".mp4")
+	for n := 2; ; n++ {
+		err := Publish(p.Temp, p.Target)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		// 移动前先记录新的候选路径，意外退出后仍能找到原片。
+		p.Target = fmt.Sprintf("%s (%d).mp4", base, n)
+		if err := p.save(); err != nil {
+			return nil, err
+		}
 	}
 
 	// 发布后即使工程更新失败也不回滚原片，保留原来的路径记录。

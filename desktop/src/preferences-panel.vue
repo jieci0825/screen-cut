@@ -37,6 +37,7 @@ import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPT
 
 import type {
     CompletionAction,
+    FileSettings,
     PreferenceView,
     RecordingDefaults,
     ShortcutAction,
@@ -106,7 +107,6 @@ const issue = ref('')
 
 // 仍处于预览阶段的选项不写入录制偏好。
 const preview = reactive({
-    groupByDate: false,
     warnLowSpace: true,
 })
 const effects = reactive({
@@ -180,6 +180,28 @@ async function saveRecording(change: Partial<RecordingDefaults>) {
         await desktopApi.setRecordingDefaults(next)
     } catch (error) {
         settings.value.recording = previous
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
+    }
+}
+
+/** 将文件管理的单项修改合并到已保存的规则，写入失败时还原预览和开关。 */
+async function saveFiles(change: Partial<FileSettings>) {
+    // 保存位置仍由系统选择器单独管理。
+    if (!settings.value || pending.value) return
+    const previous = settings.value.files
+    const next = {
+        ...previous,
+        ...change,
+    }
+    settings.value.files = next
+    issue.value = ''
+    pending.value = true
+    try {
+        await desktopApi.setFileSettings(next)
+    } catch (error) {
+        settings.value.files = previous
         issue.value = errorMessage(error)
     } finally {
         pending.value = false
@@ -433,9 +455,12 @@ onMounted(loadPreferences)
                         @change="perform('changeDirectory', $event)"
                     />
                     <SettingRow
-                        v-model="preview.groupByDate"
+                        :model-value="settings.files.groupByDate"
                         :icon="CalendarDays"
                         label="按日期自动创建文件夹"
+                        hint="按开始录制的日期将原片存入 YYYY-MM-DD 文件夹。"
+                        :disabled="pending"
+                        @update:model-value="saveFiles({ groupByDate: $event === true })"
                     />
                     <SettingRow
                         v-model="preview.warnLowSpace"
@@ -446,7 +471,11 @@ onMounted(loadPreferences)
 
                 <h2>文件命名规则</h2>
                 <div class="group">
-                    <FilenameRule />
+                    <FilenameRule
+                        :files="settings.files"
+                        :disabled="pending"
+                        @change="saveFiles"
+                    />
                 </div>
             </section>
             <p

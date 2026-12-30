@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"screen-cut/internal/project"
 	"screen-cut/internal/recording"
 )
 
@@ -55,6 +56,7 @@ type Preferences struct {
 	CompletionAction CompletionAction       `json:"completionAction"`
 	Recording        RecordingDefaults      `json:"recording"`
 	Directory        string                 `json:"directory"`
+	Files            project.FileSettings   `json:"files"`
 }
 
 // preferencesFile 将录制历史保留在宿主，避免把显示器系统标识传给页面。
@@ -75,8 +77,9 @@ func (d *Desktop) loadPreferences() {
 		preferencesFile
 		AutoOpenEditor bool `json:"autoOpenEditor"`
 	}
-	// 首次使用和旧配置默认开启提示音，用户显式关闭时保留 false。
+	// 缺失的字段使用初始值，显式关闭的提醒和留空的文件名前缀需要保留。
 	saved.PlaySound = true
+	saved.Files = project.DefaultFileSettings()
 	if data, err := os.ReadFile(d.settingsPath); err == nil {
 		_ = json.Unmarshal(data, &saved)
 	}
@@ -95,6 +98,7 @@ func (d *Desktop) loadPreferences() {
 		d.prefs.Directory = d.defaultDirectory
 	}
 	d.prefs.Recording = d.prefs.Recording.normalized()
+	d.prefs.Files = d.prefs.Files.Normalized()
 	if !d.prefs.Recording.RememberRegion {
 		d.prefs.LastRegion = savedRegion{}
 	}
@@ -175,6 +179,25 @@ func (d *Desktop) ChangeSaveDirectory(ctx context.Context, reset bool) error {
 	defer d.gate.Unlock()
 	next := d.prefs
 	next.Directory = directory
+	return d.savePreferences(next)
+}
+
+// SetFileSettings 保存文件管理偏好，根目录只能通过系统选择器修改。
+func (d *Desktop) SetFileSettings(files project.FileSettings) error {
+	// 设置页面提交的非法名称直接报错，保留之前的有效配置。
+	normalized := files.Normalized()
+	if files.Prefix != normalized.Prefix {
+		return errors.New(`文件名前缀不能以点开头，也不能包含控制字符或 <>:"/\|?*，请使用简短的有效名称`)
+	}
+	if files != normalized {
+		return errors.New("日期或时间格式无效，请重新选择")
+	}
+
+	// 只合并文件规则，保留录制期间更新的其他偏好。
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	next := d.prefs
+	next.Files = files
 	return d.savePreferences(next)
 }
 
