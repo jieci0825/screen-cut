@@ -129,8 +129,8 @@ func (c *Controller) Snapshot() Snapshot {
 	return <-result
 }
 
-// Start 在发起系统调用之前占用录制会话。
-func (c *Controller) Start(options StartOptions, name string) (Snapshot, error) {
+// Start 在发起系统调用之前占用录制会话并固定保存目录。
+func (c *Controller) Start(options StartOptions, name, directory string) (Snapshot, error) {
 	// 来源引用必须来自宿主刚刚读取的列表。
 	if options.SourceID == "" || name == "" {
 		return Snapshot{}, errors.New("请刷新并选择录制目标")
@@ -161,7 +161,7 @@ func (c *Controller) Start(options StartOptions, name string) (Snapshot, error) 
 		}
 		c.publish()
 		result <- c.view
-		go c.record(s, options)
+		go c.record(s, options, directory)
 	}
 	view := <-result
 	if view.SessionID == "" {
@@ -311,12 +311,12 @@ func (c *Controller) Stop(id string) error {
 }
 
 // record 按分配、启动、排空、检查和提交的顺序管理一次原生录制。
-func (c *Controller) record(s *session, options StartOptions) {
+func (c *Controller) record(s *session, options StartOptions, directory string) {
 	// 每条退出路径都由同一个命令释放会话，失败时只清理空文件。
 	var stats Stats
 	var original *project.Original
 	code := "storage"
-	pending, err := c.store.Reserve(s.id)
+	pending, err := c.store.Reserve(s.id, directory)
 	defer func() {
 		if err != nil && pending != nil {
 			err = pending.Abort(err)

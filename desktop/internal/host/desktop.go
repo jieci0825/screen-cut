@@ -21,16 +21,16 @@ var exportChanged = mygo.NewEvent[export.JobSnapshot]("export:changed")
 
 // Desktop 只导出页面可执行的命令，原生模块和文件路径均由宿主持有。
 type Desktop struct {
-	native       capture.Engine
-	loadErr      error
-	subscription io.Closer
-	sessions     *recording.Controller
-	exports      *export.Manager
-	videos       string
-	gate         sync.Mutex
-	closing      bool
-	settingsPath string
-	prefs        Preferences
+	native           capture.Engine
+	loadErr          error
+	subscription     io.Closer
+	sessions         *recording.Controller
+	exports          *export.Manager
+	defaultDirectory string
+	gate             sync.Mutex
+	closing          bool
+	settingsPath     string
+	prefs            Preferences
 
 	// 窗口、菜单和当前预选只在主线程访问。
 	tray            *mygo.Tray
@@ -60,13 +60,12 @@ func Initialize(d *Desktop) error {
 	}
 
 	// 生成接口与业务包的依赖关系限定在适配器。
-	d.videos = filepath.Join(videos, "Screen Cut")
+	d.defaultDirectory = filepath.Join(videos, "Screen Cut")
 	d.settingsPath = filepath.Join(data, "preferences.json")
 	d.loadPreferences()
 	d.native, d.loadErr = capture.NewEngine()
 	adapter := engine{native: d.native}
 	d.sessions = recording.New(adapter, project.Store{
-		Videos:   d.videos,
 		Projects: filepath.Join(data, "projects"),
 	}, func(view recording.Snapshot) {
 		_ = recordingChanged.Broadcast(view)

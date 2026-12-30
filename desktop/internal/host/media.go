@@ -76,15 +76,10 @@ func (d *Desktop) ExportClip(ctx context.Context, projectID string, selection ti
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:            mygo.CallerWindow(ctx),
-		Title:             "选择视频保存位置",
-		ButtonLabel:       "保存到此处",
-		DefaultPath:       d.videos,
-		Directory:         true,
-		CreateDirectories: true,
-	})
-	if err != nil || len(dirs) == 0 {
+
+	// 单次导出选择的文件夹不写回录屏偏好。
+	directory, err := chooseDirectory(ctx, "选择视频保存位置", d.Preferences().Directory)
+	if err != nil || directory == "" {
 		return nil, err
 	}
 
@@ -98,7 +93,7 @@ func (d *Desktop) ExportClip(ctx context.Context, projectID string, selection ti
 	if err != nil {
 		return nil, err
 	}
-	job, err := d.exports.Start(original, plan, dirs[0])
+	job, err := d.exports.Start(original, plan, directory)
 	return &job, err
 }
 

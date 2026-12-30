@@ -8,7 +8,6 @@ import {
     CirclePause,
     CircleStop,
     Clock3,
-    FileOutput,
     Film,
     Folder,
     Frame,
@@ -101,7 +100,6 @@ const preview = reactive({
     rememberRegion: false,
     notify: true,
     groupByDate: false,
-    askForExportLocation: true,
     warnLowSpace: true,
 })
 const effects = reactive({
@@ -160,7 +158,7 @@ async function saveRecording(change: Partial<RecordingSettings>) {
 }
 
 /** 操作成功后再更新界面，避免写入失败时显示错误的偏好。 */
-async function perform(action: 'completion' | 'directory' | 'edit', value?: string | boolean) {
+async function perform(action: 'completion' | 'directory' | 'changeDirectory' | 'edit', value?: string | boolean) {
     // 目录、原片和偏好仍由宿主管理，等待上一次操作完成再提交。
     if (!settings.value || pending.value) return
     issue.value = ''
@@ -168,9 +166,13 @@ async function perform(action: 'completion' | 'directory' | 'edit', value?: stri
     try {
         if (action === 'directory') {
             await desktopApi.openDirectory()
+        } else if (action === 'changeDirectory') {
+            // 系统选择器取消时，重新读取的仍是原来的目录。
+            await desktopApi.changeSaveDirectory(value === true)
+            settings.value = await desktopApi.preferences()
         } else if (action === 'edit') {
             await desktopApi.openEditor()
-        } else if (typeof value === 'string') {
+        } else if (action === 'completion' && typeof value === 'string') {
             // 只有原有的两项操作可以更改自动剪辑开关。
             if (value === SAVE_ONLY || value === OPEN_EDITOR) {
                 const next = value === OPEN_EDITOR
@@ -406,19 +408,15 @@ onMounted(loadPreferences)
                 <div class="group">
                     <SaveLocation
                         :directory="settings.directory"
+                        :can-reset="settings.canResetDirectory"
                         :pending="pending"
                         @open="perform('directory')"
+                        @change="perform('changeDirectory', $event)"
                     />
                     <SettingRow
                         v-model="preview.groupByDate"
                         :icon="CalendarDays"
                         label="按日期自动创建文件夹"
-                    />
-                    <SettingRow
-                        v-model="preview.askForExportLocation"
-                        :icon="FileOutput"
-                        label="导出时询问保存位置"
-                        hint="关闭后，导出的视频将保存到上方设置的录屏目录。"
                     />
                     <SettingRow
                         v-model="preview.warnLowSpace"

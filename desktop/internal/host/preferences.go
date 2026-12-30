@@ -1,8 +1,10 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -11,37 +13,89 @@ import (
 	"screen-cut/internal/recording"
 )
 
-// Preferences 保存录制默认值和完成后的动作，不包含预配置面板的临时修改。
+// Preferences 保存录制默认值、保存位置和完成后的动作。
 type Preferences struct {
 	AutoOpenEditor bool               `json:"autoOpenEditor"`
 	Recording      recording.Settings `json:"recording"`
+	Directory      string             `json:"directory"`
 }
 
-// loadPreferences 在窗口创建前补齐旧版本未保存的录制偏好。
+// loadPreferences 为首次使用和旧配置补齐录屏目录与录制参数。
 func (d *Desktop) loadPreferences() {
-	// 文件不可用时默认静默保存，单个字段异常时保留其他可读设置。
+	// 配置文件不可用时使用默认值，单个字段异常时保留其他可读设置。
 	if data, err := os.ReadFile(d.settingsPath); err == nil {
 		_ = json.Unmarshal(data, &d.prefs)
+	}
+	// 只使用绝对路径，已选择的目录暂时不可用时保留设置并报告写入错误。
+	if !filepath.IsAbs(d.prefs.Directory) {
+		d.prefs.Directory = d.defaultDirectory
 	}
 	d.prefs.Recording = d.prefs.Recording.Normalized()
 }
 
-// Preferences 返回已保存的偏好副本和原片目录。
+type PreferenceView struct {
+	Preferences
+	CanResetDirectory bool `json:"canResetDirectory"`
+}
+
+// Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。
 func (d *Desktop) Preferences() PreferenceView {
 	// 等待写入完成，避免刚打开的预配置面板读到一半的修改。
 	d.gate.Lock()
 	defer d.gate.Unlock()
 	return PreferenceView{
-		AutoOpenEditor: d.prefs.AutoOpenEditor,
-		Recording:      d.prefs.Recording,
-		Directory:      d.videos,
+		Preferences:       d.prefs,
+		CanResetDirectory: d.prefs.Directory != d.defaultDirectory,
 	}
 }
 
-type PreferenceView struct {
-	AutoOpenEditor bool               `json:"autoOpenEditor"`
-	Recording      recording.Settings `json:"recording"`
-	Directory      string             `json:"directory"`
+// chooseDirectory 由系统选择目录，取消时返回空路径。
+func chooseDirectory(ctx context.Context, title, directory string) (string, error) {
+	// 录屏偏好和单次导出都从当前保存位置开始选择。
+	dirs, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:            mygo.CallerWindow(ctx),
+		Title:             title,
+		ButtonLabel:       "保存到此处",
+		DefaultPath:       directory,
+		Directory:         true,
+		CreateDirectories: true,
+	})
+	if err != nil || len(dirs) == 0 {
+		return "", err
+	}
+	return dirs[0], ctx.Err()
+}
+
+// ChangeSaveDirectory 使用系统选择的目录或恢复默认位置，从下一次录制生效。
+func (d *Desktop) ChangeSaveDirectory(ctx context.Context, reset bool) error {
+	// 选择期间不占用录制锁，取消选择保留原设置。
+	directory := d.defaultDirectory
+	if !reset {
+		selected, err := chooseDirectory(ctx, "选择录屏保存位置", d.Preferences().Directory)
+		if err != nil || selected == "" {
+			return err
+		}
+		directory = selected
+	}
+
+	// 确认可创建和清理文件，避免到录制时才发现目录不可写。
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("无法创建录屏目录：%w", err)
+	}
+	probe, err := os.CreateTemp(directory, ".screen-cut-*")
+	if err != nil {
+		return fmt.Errorf("无法写入录屏目录：%w", err)
+	}
+	if err := errors.Join(probe.Close(), os.Remove(probe.Name())); err != nil {
+		return fmt.Errorf("无法清理录屏目录中的临时文件：%w", err)
+	}
+
+	// 只合并新路径，保留选择期间更新的其他偏好。
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	next := d.prefs
+	next.Directory = directory
+	return d.savePreferences(next)
 }
 
 // SetAutoOpenEditor 在写入成功后才更改本次进程的自动剪辑行为。
@@ -91,11 +145,12 @@ func (d *Desktop) savePreferences(next Preferences) error {
 	return nil
 }
 
-// OpenDirectory 从偏好设置打开原片目录，首次使用时创建。
+// OpenDirectory 从偏好设置打开当前录屏目录，首次使用时创建。
 func (d *Desktop) OpenDirectory() error {
-	// 不接受前端传入任意路径。
-	if err := os.MkdirAll(d.videos, 0o700); err != nil {
+	// 使用同一份目录快照完成创建和打开。
+	directory := d.Preferences().Directory
+	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	return mygo.Shell.OpenPath(d.videos)
+	return mygo.Shell.OpenPath(directory)
 }

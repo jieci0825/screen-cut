@@ -12,7 +12,6 @@ import (
 )
 
 type Store struct {
-	Videos   string
 	Projects string
 }
 
@@ -52,9 +51,9 @@ type Pending struct {
 }
 
 // Reserve 在首次写入前为这次录制单独建立工程。
-func (s Store) Reserve(sessionID string) (*Pending, error) {
-	// 原片在系统视频目录，工程放在应用数据目录。
-	for _, dir := range []string{s.Videos, s.Projects} {
+func (s Store) Reserve(sessionID, directory string) (*Pending, error) {
+	// 视频写入本次录制选定的目录，工程记录保留在应用数据目录。
+	for _, dir := range []string{directory, s.Projects} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
@@ -71,8 +70,8 @@ func (s Store) Reserve(sessionID string) (*Pending, error) {
 		Version:   1,
 		SessionID: sessionID,
 		ProjectID: id,
-		Temp:      filepath.Join(s.Videos, "."+id+".recording.mp4"),
-		Target:    filepath.Join(s.Videos, name),
+		Temp:      filepath.Join(directory, "."+id+".recording.mp4"),
+		Target:    filepath.Join(directory, name),
 		manifest:  filepath.Join(dir, "project.json"),
 	}
 	if err := p.save(); err != nil {

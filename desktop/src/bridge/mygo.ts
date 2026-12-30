@@ -50,6 +50,7 @@ export interface PreferenceView {
   autoOpenEditor: boolean;
   recording: Settings;
   directory: string;
+  canResetDirectory: boolean;
 }
 
 export interface Range {
@@ -118,17 +119,19 @@ export const Desktop = {
   cancelCountdown: bind<[], void>("Desktop.CancelCountdown", () => []),
   /** CancelExport 请求取消并等待 FFmpeg 退出。 */
   cancelExport: bind<[string], void>("Desktop.CancelExport", (jobID: string) => [jobID]),
+  /** ChangeSaveDirectory 使用系统选择的目录或恢复默认位置，从下一次录制生效。 */
+  changeSaveDirectory: bind<[boolean], void>("Desktop.ChangeSaveDirectory", (reset: boolean) => [reset]),
   /** ExportClip 通过系统对话框选择目标目录，取消选择时不创建任务。 */
   exportClip: bind<[string, Range], JobSnapshot | null>("Desktop.ExportClip", (projectID: string, selection: Range) => [projectID, selection]),
   /** ExportStatus 获取最近一次导出进度或结果。 */
   exportStatus: bind<[], JobSnapshot>("Desktop.ExportStatus", () => []),
-  /** OpenDirectory 从偏好设置打开原片目录，首次使用时创建。 */
+  /** OpenDirectory 从偏好设置打开当前录屏目录，首次使用时创建。 */
   openDirectory: bind<[], void>("Desktop.OpenDirectory", () => []),
   /** OpenEditor 允许用户从偏好设置手动剪辑最近一段已保存的录屏。 */
   openEditor: bind<[], void>("Desktop.OpenEditor", () => []),
   /** PlanClip 使用当前原片长度校验播放器选区。 */
   planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
-  /** Preferences 返回已保存的偏好副本和原片目录。 */
+  /** Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。 */
   preferences: bind<[], PreferenceView>("Desktop.Preferences", () => []),
   /** PreviewURL 返回当前系统 WebView 识别的只读媒体地址。 */
   previewURL: bind<[string], string>("Desktop.PreviewURL", (projectID: string) => [projectID]),

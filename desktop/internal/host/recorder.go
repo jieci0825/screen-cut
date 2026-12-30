@@ -330,7 +330,8 @@ func (d *Desktop) beginRecording(options recording.StartOptions) error {
 		return errors.New("请等待当前任务结束")
 	}
 	d.recorder.Hide()
-	if _, err = d.sessions.Start(options, name); err != nil {
+	// 将保存位置固定到本次会话，录制途中更改目录只影响后续录制。
+	if _, err = d.sessions.Start(options, name, d.prefs.Directory); err != nil {
 		return err
 	}
 
