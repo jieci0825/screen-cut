@@ -1,15 +1,38 @@
 # Screen Cut
 
-Screen Cut 是一款轻量录屏工具，支持录制全屏、选区或单个窗口。录完后可以将选中的片段另存为 MP4，同时保留原片。
+Screen Cut 是一款常驻 macOS 菜单栏的录屏工具。你可以录制全屏、选区或单个窗口，同时录下麦克风和系统声音。录完后，还能把需要的片段另存为 MP4，保留完整原片。
 
-**macOS 版仅支持 M 系列芯片（arm64）。** 录屏、保存和预览原片需要 macOS 14.4 或更高版本。剪切并导出片段需要 macOS 26.0 或更高版本。
+**仅支持搭载 Apple M 系列芯片的 Mac。** 录屏和预览需要 macOS 14.4 或更高版本，剪切和导出片段需要 macOS 26.0 或更高版本。
 
-## 快速开始
+## 安装
 
-先安装 Bun、Node.js 和 Go 1.27.5 或更高版本。
+### 下载 DMG
 
-- **macOS** 需安装 Xcode（Swift 6）并使用 arm64 版 Bun。
-- **Windows** 需安装 Rust（MSVC 工具链）、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。
+在[最新版本页面](https://github.com/jieci0825/screen-cut/releases/latest)的 **Assets** 中下载 `.dmg` 文件。打开后，将 Screen Cut 拖到「应用程序」文件夹。
+
+### 使用 Homebrew
+
+```sh
+brew install --cask jieci0825/tap/screen-cut
+```
+
+> 当前版本未经 Apple 公证。若首次打开时提示无法验证开发者，请在确认来源可信且文件未被篡改后，前往「系统设置 → 隐私与安全性」，点按[「仍要打开」](https://support.apple.com/zh-cn/102445)。
+
+## 快速使用
+
+打开 Screen Cut 后，点击屏幕顶部菜单栏的 <img src="desktop/internal/host/tray.png" width="16" height="16" alt="Screen Cut"> 图标。默认只保存原片。**如果需要剪切**，请先在「偏好设置 → 录制完成后」中选择「打开剪辑窗口」。
+
+1. 在菜单中选择「录制」，首次使用时按提示授予录屏权限。
+2. 选择「全屏」「选区」或「窗口」，按需开启麦克风和系统声音，点击「开始录制」。
+3. 点击菜单栏的 <img src="desktop/internal/host/recording.png" width="16" height="16" alt="录制中"> 图标，选择「停止」。原片默认保存在 `~/Movies/Screen Cut/`。
+4. 如已开启剪辑窗口，点击「剪切」，拖动选区两端，再点击「确认」导出片段。
+
+Screen Cut 启动后会自动检查更新。你也可以在菜单栏选择「检查更新…」。
+
+<details>
+<summary>从源码运行（macOS 开发）</summary>
+
+先安装 arm64 版 Bun、Node.js、Go 1.27.5 或更高版本，以及 Xcode（Swift 6）。
 
 ```sh
 git clone https://github.com/jieci0825/screen-cut.git
@@ -18,11 +41,6 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-macOS 用户也可以在克隆后双击仓库根目录的 `start-dev.command` 启动。首次录制时，请按系统提示授予录屏权限。
+也可以在克隆后双击仓库根目录的 `start-dev.command` 启动。
 
-## 录制与剪辑
-
-1. 点击菜单栏或系统托盘中的 Screen Cut 图标。如需剪辑，先在「偏好设置 → 录制完成后」中选择「打开剪辑窗口」。
-2. 从菜单选择「录制」，选好录制范围后点击「开始录制」。macOS 还可同时录制麦克风和系统声音。
-3. 从菜单选择「停止」。原片默认保存在系统视频目录下的 `Screen Cut` 文件夹中。
-4. 在剪辑窗口点击「剪切」，拖动选区两端，再点击「确认」导出片段。
+</details>
