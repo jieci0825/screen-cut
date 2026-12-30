@@ -94,7 +94,7 @@ input:hover {
 input:focus {
     outline: none;
     background: var(--tint);
-    border-color: var(--accent);
+    border-color: var(--focus-border);
 }
 
 .shortcut:focus-within svg,

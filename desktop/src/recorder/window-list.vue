@@ -68,7 +68,7 @@ label {
 }
 
 label:focus-within {
-    border-color: var(--accent);
+    border-color: var(--focus-border);
 }
 
 input {

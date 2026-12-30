@@ -682,13 +682,9 @@ onUnmounted(() => {
     transform: rotate(180deg);
 }
 
-.source:has(select):hover {
+.source:has(select):hover,
+.source:has(select:focus-visible) {
     background: var(--fill);
-    border-radius: var(--radius-base);
-}
-
-.source:focus-within {
-    outline: 2px solid var(--accent);
     border-radius: var(--radius-base);
 }
 

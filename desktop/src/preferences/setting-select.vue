@@ -230,7 +230,6 @@ button {
 }
 
 .compact button[aria-expanded='true'] .value {
-    box-shadow: inset 0 0 0 1px var(--accent);
     color: var(--accent);
 }
 
@@ -245,7 +244,7 @@ svg {
 }
 
 button[aria-expanded='true'] {
-    border-color: var(--accent);
+    border-color: var(--focus-border);
 }
 
 button[aria-expanded='true'] .value svg {
