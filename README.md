@@ -37,7 +37,18 @@ xattr -dr com.apple.quarantine "/Applications/Screen Cut.app"
 
 ## 快速使用
 
-打开 Screen Cut 后，点击屏幕顶部菜单栏的 <img src="desktop/internal/host/tray.png" width="16" height="16" alt="Screen Cut"> 图标。默认只保存原片。如果需要在录制后预览或剪切，请先在「偏好设置 → 录制完成后」中选择「打开剪辑窗口」。
+Screen Cut 启动时不会弹出主窗口。点击屏幕顶部菜单栏中的 <img src="desktop/internal/host/tray.png" width="16" height="16" alt="Screen Cut"> 图标即可打开菜单。
+
+> [!IMPORTANT]
+> **打开应用后，菜单栏里找不到 Screen Cut 图标？**
+>
+> 菜单栏右侧的图标太多时，Screen Cut 可能排在这组图标的末尾（靠近屏幕中间），因空间不足而被隐藏。
+>
+> 1. 先切换到「访达」，将指针移到屏幕顶部，从时钟往左找。如果使用了菜单栏管理工具，请先展开隐藏的图标。
+> 2. 如果仍看不到，暂时退出几个不常用的菜单栏应用，腾出空间。使用 macOS 26.0 或更高版本时，还可以在[「系统设置 → 菜单栏」](https://support.apple.com/zh-cn/guide/mac-help/mchlad96d366/mac)的「允许在菜单栏显示」列表中，确认 Screen Cut 已开启。
+> 3. 找到图标后，按住 **Command（⌘）** 键，将图标沿菜单栏向右拖到时钟附近，方便下次使用。
+
+Screen Cut 默认只保存原片。如果需要在录制后预览或剪切，请先在「偏好设置 → 录制完成后」中选择「打开剪辑窗口」。
 
 1. 在菜单中选择「录制」，首次使用时按提示授予录屏权限。
 2. 选择「全屏」「选区」或「窗口」，按需开启麦克风和系统声音，点击「开始录制」。
