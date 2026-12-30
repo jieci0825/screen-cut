@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { currentWindow } from 'mygo-runtime'
-
 import EditorPanel from './editor/editor-panel.vue'
 import PreferencesPanel from './preferences-panel.vue'
 import RecorderPanel from './recorder/recorder-panel.vue'
@@ -32,7 +30,6 @@ if (page === 'preferences') {
             :key="view.original.projectId"
             :original="view.original"
             :view="view"
-            @back="currentWindow.close()"
         />
         <section
             v-else

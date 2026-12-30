@@ -142,12 +142,12 @@ export function usePlayer(original: Original) {
         await resume()
     }
 
-    /** 无法解码时保留原片定位和独立导出入口。 */
+    /** 无法解码时停止预览，仍允许导出。 */
     function fail() {
         // 不把预览失败解释成录制失败。
         pause()
         ready.value = false
-        issue.value = '无法预览此视频，请定位原片检查文件或系统解码支持。'
+        issue.value = '无法预览此视频，请检查原片文件或系统解码支持。'
     }
 
     /** 剪辑器被预选面板隐藏时暂停预览，保留当前播放位置。 */

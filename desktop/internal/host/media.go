@@ -3,7 +3,9 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"time"
 
@@ -109,21 +111,50 @@ func (d *Desktop) CancelExport(jobID string) error {
 	return d.exports.Cancel(jobID)
 }
 
-// Reveal 在系统文件管理器中定位原片或已完成的导出。
-func (d *Desktop) Reveal(id string) error {
-	// 两类文件都只能按宿主发放的标识访问。
+// videoPath 只允许按宿主发放的标识定位或复制已保存的视频。
+func (d *Desktop) videoPath(id string) (string, error) {
+	// 已完成的导出可能在录屏目录之外，始终使用提交时的真实路径。
 	job := d.exports.Snapshot()
 	if job.State == "completed" && job.JobID == id {
-		return mygo.Shell.RevealItem(job.Path)
+		info, err := os.Lstat(job.Path)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("无法找到导出的视频，请检查文件")
+		}
+		return job.Path, nil
 	}
+
+	// 沿用播放器对原片的身份校验。
 	original, err := d.original(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	file, err := original.Open()
 	if err != nil {
-		return err
+		return "", err
 	}
 	file.Close()
-	return mygo.Shell.RevealItem(original.Path)
+	return original.Path, nil
+}
+
+// Reveal 在系统文件管理器中定位原片或已完成的导出。
+func (d *Desktop) Reveal(id string) error {
+	// 选中实际文件，之后修改保存位置也能找到这次录屏。
+	path, err := d.videoPath(id)
+	if err != nil {
+		return err
+	}
+	return mygo.Shell.RevealItem(path)
+}
+
+// CopyVideo 将已保存的视频作为文件放到系统剪贴板。
+func (d *Desktop) CopyVideo(id string) error {
+	// 使用系统文件列表，支持在访达和资源管理器中直接粘贴。
+	path, err := d.videoPath(id)
+	if err != nil {
+		return err
+	}
+	if err := mygo.Clipboard.WriteFiles(path); err != nil {
+		return fmt.Errorf("视频已保存，复制到剪贴板失败：%w", err)
+	}
+	return nil
 }

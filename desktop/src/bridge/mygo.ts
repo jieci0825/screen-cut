@@ -121,6 +121,8 @@ export const Desktop = {
   cancelExport: bind<[string], void>("Desktop.CancelExport", (jobID: string) => [jobID]),
   /** ChangeSaveDirectory 使用系统选择的目录或恢复默认位置，从下一次录制生效。 */
   changeSaveDirectory: bind<[boolean], void>("Desktop.ChangeSaveDirectory", (reset: boolean) => [reset]),
+  /** CopyVideo 将已保存的视频作为文件放到系统剪贴板。 */
+  copyVideo: bind<[string], void>("Desktop.CopyVideo", (id: string) => [id]),
   /** ExportClip 通过系统对话框选择目标目录，取消选择时不创建任务。 */
   exportClip: bind<[string, Range], JobSnapshot | null>("Desktop.ExportClip", (projectID: string, selection: Range) => [projectID, selection]),
   /** ExportStatus 获取最近一次导出进度或结果。 */
