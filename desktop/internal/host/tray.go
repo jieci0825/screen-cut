@@ -54,6 +54,17 @@ func (d *Desktop) installTray() error {
 
 // menu 在录制期间提供暂停或继续，暂停中也可以直接停止。
 func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
+	// 安装期间不接收新的录制或退出命令，取消只作用于本次下载。
+	if cancel := d.updates.cancelDownload; cancel != nil {
+		return mygo.NewMenu([]*mygo.MenuItem{
+			{
+				ID:    "cancel-update",
+				Label: "取消更新",
+				Click: func(*mygo.MenuItem, *mygo.Window) { cancel() },
+			},
+		})
+	}
+
 	// 只为可用操作显示已经注册成功的快捷键。
 	prefs := d.Preferences()
 	var items []*mygo.MenuItem
@@ -122,16 +133,34 @@ func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
 		})
 	}
 
+	// 手动检查和后台检查共用同一个请求，录制时不弹出更新提示。
+	items = append(items, &mygo.MenuItem{
+		ID:    "preferences",
+		Label: "偏好设置",
+		Badge: trayMenuPadding,
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.showPreferences()
+		},
+	})
+	if runtime.GOOS == "darwin" {
+		label := "检查更新…"
+		if d.updates.checking {
+			label = "正在检查更新…"
+		} else if d.updates.pending != nil {
+			label = "有新版本，空闲后提醒"
+		}
+		items = append(items, &mygo.MenuItem{
+			ID:       "check-updates",
+			Label:    label,
+			Disabled: d.updates.checking || view.State != recording.Idle,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.checkForUpdates(true)
+			},
+		})
+	}
+
 	// 退出走统一的应用收尾流程，不能通过关窗代替。
 	return mygo.NewMenu(append(items,
-		&mygo.MenuItem{
-			ID:    "preferences",
-			Label: "偏好设置",
-			Badge: trayMenuPadding,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.showPreferences()
-			},
-		},
 		mygo.Separator(),
 		&mygo.MenuItem{
 			ID:    "quit",

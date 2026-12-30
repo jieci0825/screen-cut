@@ -29,6 +29,7 @@ type Desktop struct {
 	defaultDirectory string
 	gate             sync.Mutex
 	closing          bool
+	readyToQuit      atomic.Bool
 	settingsPath     string
 	prefs            preferencesFile
 	shortcutEdits    sync.Mutex
@@ -44,6 +45,7 @@ type Desktop struct {
 	display         mygo.Display
 	catalog         capture.Catalog
 	lastView        recording.Snapshot
+	updates         updateState
 }
 
 // Initialize 在创建窗口前注册只读媒体协议并连接原生通知。
@@ -96,7 +98,11 @@ func Initialize(d *Desktop) error {
 
 	// 先恢复全局快捷键，首次创建菜单时就能排除被占用的组合。
 	d.installShortcuts()
-	return d.installTray()
+	if err := d.installTray(); err != nil {
+		return err
+	}
+	d.startUpdater()
+	return nil
 }
 
 // Recording 返回当前会话与最近一份可用原片。
@@ -108,9 +114,8 @@ func (d *Desktop) Recording() recording.Snapshot {
 // protectQuit 将退出保护放在应用上，即使没有可见窗口也能等到原片保存。
 func (d *Desktop) protectQuit() {
 	// 普通关窗不终止应用。显式退出先取消一次，收尾完成后再放行。
-	var ready atomic.Bool
 	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
-		if ready.Load() || event.SessionEnding {
+		if d.readyToQuit.Load() || event.SessionEnding {
 			return
 		}
 		event.PreventDefault()
@@ -139,13 +144,23 @@ func (d *Desktop) protectQuit() {
 				showIssue("导出失败", d.exports.Snapshot().Message)
 				return
 			}
-			if d.subscription != nil {
-				_ = d.subscription.Close()
-			}
-			ready.Store(true)
-			mygo.App.Quit()
+			d.finishQuit(false)
 		}()
 	})
+}
+
+// finishQuit 在录制和导出都已结束后释放原生订阅，再执行退出或更新重启。
+func (d *Desktop) finishQuit(relaunch bool) {
+	// MyGo 的重启请求一旦被退出保护拦截就会失效，调用前必须先放行。
+	if d.subscription != nil {
+		_ = d.subscription.Close()
+	}
+	d.readyToQuit.Store(true)
+	if relaunch {
+		mygo.App.Relaunch()
+	} else {
+		mygo.App.Quit()
+	}
 }
 
 // allowRetry 解除失败的退出请求对后续操作的限制。

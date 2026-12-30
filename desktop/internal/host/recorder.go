@@ -36,7 +36,7 @@ type Catalog struct {
 // showRecorder 在点击菜单的显示器上打开透明预选层，不创建普通主窗口。
 func (d *Desktop) showRecorder() {
 	// 导出完成前不能替换原片。重复点击时只唤起已有面板。
-	if d.sessions.Snapshot().State != recording.Idle {
+	if d.updates.cancelDownload != nil || d.sessions.Snapshot().State != recording.Idle {
 		return
 	}
 	if d.exports.Snapshot().State == "running" {
