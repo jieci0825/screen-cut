@@ -21,6 +21,7 @@ const emit = defineEmits<{
 }>()
 
 const style = computed(() => ({
+    '--played': `${(props.playheadUs / props.durationUs) * 100}%`,
     '--start': `${(selection.value.startUs / props.durationUs) * 100}%`,
     '--end': `${(selection.value.endUs / props.durationUs) * 100}%`,
 }))
@@ -170,7 +171,21 @@ function reset() {
 }
 
 .tracks {
-    padding: 0 14px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    gap: 4px;
+    margin-inline: 14px;
+}
+
+/* 轨道两端对齐滑块中心，和下方剪切选区共用同一时间刻度。 */
+.tracks::before {
+    --remaining: color-mix(in srgb, var(--border) 75%, var(--muted));
+    content: '';
+    grid-area: 1 / 1;
+    height: 6px;
+    border-radius: var(--radius-small);
+    background: linear-gradient(to right, var(--accent) var(--played), var(--remaining) var(--played));
 }
 
 input {
@@ -182,23 +197,31 @@ input {
 }
 
 .seek {
-    width: calc(100% + 12px);
-    margin: 0 -6px 6px;
-    height: 16px;
+    grid-area: 1 / 1;
+    width: calc(100% + 14px);
+    margin-inline: -7px;
+    padding: 0;
+    height: 24px;
 }
 
 .seek::-webkit-slider-runnable-track {
-    height: 3px;
-    background: var(--border);
+    height: 14px;
+    background: transparent;
 }
 
 .seek::-webkit-slider-thumb {
     appearance: none;
-    width: 12px;
-    height: 12px;
-    margin-top: -4px;
-    border-radius: var(--radius-base);
-    background: var(--text);
+    box-sizing: border-box;
+    width: 14px;
+    height: 14px;
+    border: 2px solid var(--accent);
+    border-radius: var(--radius-large);
+    background: white;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
+}
+
+.seek:is(:hover, :focus-visible, :active)::-webkit-slider-thumb {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .selection {
