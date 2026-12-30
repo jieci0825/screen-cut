@@ -1,4 +1,4 @@
-// Package export 管理单个导出任务和成品提交，原片始终只读。
+// Package export 管理批量导出和成品提交，原片始终只读。
 package export
 
 import (
@@ -22,9 +22,10 @@ type JobSnapshot struct {
 	JobID     string `json:"jobId"`
 	ProjectID string `json:"projectId"`
 	State     string `json:"state"`
+	ClipIndex int    `json:"clipIndex"`
+	ClipCount int    `json:"clipCount"`
 	Percent   int    `json:"percent"`
 	ElapsedMs int64  `json:"elapsedMs"`
-	Path      string `json:"path"`
 	Message   string `json:"message"`
 }
 
@@ -54,8 +55,8 @@ func (m *Manager) publish() {
 	m.Emit(m.view)
 }
 
-// Start 固定本次选择和目标目录，后台编码不依赖页面生命周期。
-func (m *Manager) Start(original *project.Original, plan timeline.OutputPlan, directory string) (JobSnapshot, error) {
+// Start 将所有片段作为一个后台任务，统一报告进度和响应取消。
+func (m *Manager) Start(original *project.Original, plans []timeline.OutputPlan) (JobSnapshot, error) {
 	// 一次只允许一个导出任务占用编码器。
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -70,9 +71,11 @@ func (m *Manager) Start(original *project.Original, plan timeline.OutputPlan, di
 		JobID:     rand.Text(),
 		ProjectID: original.ID,
 		State:     "running",
+		ClipIndex: 1,
+		ClipCount: len(plans),
 	}
 	m.publish()
-	go m.run(ctx, original, plan, directory, m.view.JobID)
+	go m.run(ctx, original, plans, m.view.JobID)
 	return m.view, nil
 }
 
@@ -91,14 +94,11 @@ func (m *Manager) Cancel(id string) error {
 	return nil
 }
 
-// run 在宿主选定的文件夹中生成独立成品，任何失败均保留原始录屏。
-func (m *Manager) run(ctx context.Context, original *project.Original, plan timeline.OutputPlan, dir, id string) {
-	// 每个任务拥有独立临时文件，最终名称保留原片名称以便辨认。
+// run 等所有片段编码并校验通过后，再在原片目录发布成品。
+func (m *Manager) run(ctx context.Context, original *project.Original, plans []timeline.OutputPlan, id string) {
+	// 整批编码期间只写临时文件，取消或编码失败后可以直接重试。
 	started := time.Now()
-	base := strings.TrimSuffix(filepath.Base(original.Path), ".mp4")
-	target := filepath.Join(dir, base+"-片段-"+id[:8]+".mp4")
-	temp := filepath.Join(dir, "."+id+".export.mp4")
-	err := m.encode(ctx, original, plan, temp)
+	temps, err := m.encodeClips(ctx, original, plans, id)
 
 	// 最后一次取消检查和改名共用同一把锁，保证取消后不再提交。
 	m.mu.Lock()
@@ -106,10 +106,21 @@ func (m *Manager) run(ctx context.Context, original *project.Original, plan time
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	} else if err == nil {
-		err = project.Publish(temp, target)
+		base := strings.TrimSuffix(original.Path, filepath.Ext(original.Path))
+		for i, temp := range temps {
+			if err = publishClip(temp, fmt.Sprintf("%s-%02d", base, i+1)); err != nil {
+				err = fmt.Errorf("已保存 %d 个片段，片段 %02d 保存失败：%w", i, i+1, err)
+				temps = temps[i:]
+				break
+			}
+		}
 	}
+
+	// 只清理本次任务尚未发布的临时文件。
 	if err != nil {
-		_ = os.Remove(temp)
+		for _, temp := range temps {
+			_ = os.Remove(temp)
+		}
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -119,7 +130,6 @@ func (m *Manager) run(ctx context.Context, original *project.Original, plan time
 		m.view.Message = err.Error()
 	default:
 		m.view.State = "completed"
-		m.view.Path = target
 		m.view.Percent = 100
 	}
 	m.view.ElapsedMs = time.Since(started).Milliseconds()
@@ -127,6 +137,58 @@ func (m *Manager) run(ctx context.Context, original *project.Original, plan time
 	m.cancel = nil
 	m.publish()
 	close(m.done)
+}
+
+// publishClip 保留片段序号，同名时沿用原片的重名后缀。
+func publishClip(temp, base string) error {
+	// 由文件系统判断重名，即使其他程序同时创建目标也不会覆盖。
+	target := base + ".mp4"
+	for n := 2; ; n++ {
+		err := project.Publish(temp, target)
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		target = fmt.Sprintf("%s (%d).mp4", base, n)
+	}
+}
+
+// encodeClips 串行编码并按片段时长计算整批进度，出错时返回所有待清理的路径。
+func (m *Manager) encodeClips(ctx context.Context, original *project.Original, plans []timeline.OutputPlan, id string) ([]string, error) {
+	// 每个片段都会单独编码，重叠的时间需要分别计入总时长。
+	var totalUs, finishedUs int64
+	for _, plan := range plans {
+		totalUs += plan.DurationUs
+	}
+
+	// 临时文件放在原片目录，确保校验后可以在同一文件系统内改名。
+	dir := filepath.Dir(original.Path)
+	temps := make([]string, 0, len(plans))
+	for i, plan := range plans {
+		if err := ctx.Err(); err != nil {
+			return temps, err
+		}
+		temp := filepath.Join(dir, fmt.Sprintf(".%s-%02d.export.mp4", id, i+1))
+		temps = append(temps, temp)
+
+		// 切换到下一段时立即更新序号，全部提交前进度最多为 99%。
+		progress := func(percent int) {
+			// FFmpeg 可能多次报告同一进度，只有可见状态变化时才通知窗口。
+			overall := int((finishedUs*100 + plan.DurationUs*int64(percent)) / totalUs)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.view.ClipIndex != i+1 || overall > m.view.Percent {
+				m.view.ClipIndex = i + 1
+				m.view.Percent = overall
+				m.publish()
+			}
+		}
+		progress(0)
+		if err := m.encode(ctx, original, plan, temp, progress); err != nil {
+			return temps, fmt.Errorf("片段 %02d 导出失败：%w", i+1, err)
+		}
+		finishedUs += plan.DurationUs
+	}
+	return temps, nil
 }
 
 // exportBitrate 根据原片实际尺寸、录制档位和导出帧率计算 H.264 目标平均码率。
@@ -153,7 +215,7 @@ func exportBitrate(original *project.Original, frameRate int) int {
 }
 
 // encode 核对原片身份、运行编码器并复查音视频轨，视频时长误差至多一帧。
-func (m *Manager) encode(ctx context.Context, original *project.Original, plan timeline.OutputPlan, temp string) error {
+func (m *Manager) encode(ctx context.Context, original *project.Original, plan timeline.OutputPlan, temp string, progress func(int)) error {
 	// 编码期间持有原片引用，并在提交前再次确认路径指向的文件未变。
 	file, err := original.Open()
 	if err != nil {
@@ -166,14 +228,7 @@ func (m *Manager) encode(ctx context.Context, original *project.Original, plan t
 		frameRate = 30
 	}
 	bitrate := exportBitrate(original, frameRate)
-	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, frameRate, bitrate, original.HasAudio, func(percent int) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if percent > m.view.Percent {
-			m.view.Percent = percent
-			m.publish()
-		}
-	})
+	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, frameRate, bitrate, original.HasAudio, progress)
 	if err != nil {
 		return err
 	}

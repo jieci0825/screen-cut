@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Check, Copy, FolderOpen, Pause, Play, Scissors, SquarePlay, Volume2, VolumeOff } from 'lucide-vue-next'
+import { computed, ref, shallowRef, watch } from 'vue'
+import { Check, Pause, Play, Scissors, Volume2, VolumeOff } from 'lucide-vue-next'
 import { currentWindow } from 'mygo-runtime'
 
-import { desktopApi } from '../bridge'
 import { errorMessage, formatRecordingInfo, formatTime } from '../format'
 import ClipTimeline from './clip-timeline.vue'
 import { useExport } from './use-export'
@@ -37,71 +36,51 @@ const fullRange: ClipRange = {
     endUs: props.original.durationUs,
 }
 
-const isTrimming = ref(false)
+const clips = shallowRef<ClipRange[]>([])
 const isMuted = ref(false)
-const selection = ref<ClipRange>(fullRange)
-const filePending = ref(false)
-const fileIssue = ref('')
+const closing = ref(false)
+const closeIssue = ref('')
 
 const filename = computed(() => props.original.path.split(/[\\/]/).pop())
-const busy = computed(() => filePending.value || pending.value || running.value)
-const issue = computed(() => fileIssue.value || exportIssue.value || job.value?.message || playerIssue.value)
-const savedVideoId = computed(() => {
-    // 未剪切或重置到全长时，直接使用录制完成时保存的文件。
-    const { startUs, endUs } = selection.value
-    if (startUs === 0 && endUs === props.original.durationUs) return props.original.projectId
-
-    // 复制失败后允许重试，选区未变时复用已导出的片段。
-    const clip = completed.value
-    if (clip && clip.selection.startUs === startUs && clip.selection.endUs === endUs) return clip.jobId
-})
+const isTrimming = computed(() => clips.value.length > 0)
+const busy = computed(() => closing.value || pending.value || running.value)
+const issue = computed(() => closeIssue.value || exportIssue.value || job.value?.message || playerIssue.value)
 
 /** 切换剪切工具，保留当前播放位置。 */
 function toggleTrimming() {
-    // 结束选段预览，取消剪切后恢复对原片的操作。
+    // 初次剪切默认选中全片，取消时清空全部选区。
     pause()
-    isTrimming.value = !isTrimming.value
-    if (!isTrimming.value) selection.value = fullRange
+    clips.value = isTrimming.value ? [] : [fullRange]
 }
 
-/** 在系统中选中当前视频，或在确认成功后关闭预览窗口。 */
-async function handleFile(id: string, action: 'reveal' | 'copy' | 'confirm') {
-    // 文件操作只使用宿主返回的工程或导出任务标识。
-    if (filePending.value) return
-    filePending.value = true
-    fileIssue.value = ''
+/** 原片已保存或整批导出成功后关闭窗口。 */
+async function closeEditor() {
+    // 关窗失败时保留当前草稿，方便重试。
+    if (closing.value) return
+    closing.value = true
+    closeIssue.value = ''
     try {
-        if (action === 'reveal') {
-            await desktopApi.reveal(id)
-            return
-        }
-
-        // 复制失败时保留窗口和已经保存的视频，方便再次操作。
-        if (action === 'copy') await desktopApi.copyVideo(id)
         await currentWindow.close()
     } catch (error) {
-        fileIssue.value = errorMessage(error)
+        closeIssue.value = errorMessage(error)
     } finally {
-        filePending.value = false
+        closing.value = false
     }
 }
 
-/** 确认当前视频，只有尚未保存的选段需要导出。 */
-function confirmVideo(shouldCopy: boolean) {
-    // 暂停播放后按选区判断，播放头位置不改变导出范围。
+/** 确认原片或一次导出所有片段。 */
+function confirmVideo() {
+    // 每次编辑都会替换片段数组，重试关窗时不用重复导出同一批片段。
     if (busy.value) return
     pause()
-    fileIssue.value = ''
-    if (savedVideoId.value) {
-        void handleFile(savedVideoId.value, shouldCopy ? 'copy' : 'confirm')
-    } else {
-        void save(selection.value, shouldCopy)
-    }
+    closeIssue.value = ''
+    if (!isTrimming.value || completed.value === clips.value) void closeEditor()
+    else void save(clips.value)
 }
 
-watch(completed, (clip) => {
-    // 取消或失败时继续显示选区，只有成功生成文件才执行后续操作。
-    if (clip) void handleFile(clip.jobId, clip.shouldCopy ? 'copy' : 'confirm')
+watch(completed, (saved) => {
+    // 取消或失败时保留选区，只有本窗口发起的导出全部成功才关窗。
+    if (saved) void closeEditor()
 })
 </script>
 
@@ -132,9 +111,8 @@ watch(completed, (clip) => {
 
     <section class="controls">
         <ClipTimeline
-            v-model="selection"
+            v-model="clips"
             :inert="busy"
-            :is-trimming="isTrimming"
             :duration-us="original.durationUs"
             :playhead-us="playheadUs"
             @seek="seek"
@@ -175,15 +153,6 @@ watch(completed, (clip) => {
             </div>
             <div class="row actions">
                 <button
-                    v-if="isTrimming"
-                    :disabled="!ready"
-                    class="button"
-                    @click="play(selection)"
-                >
-                    <SquarePlay />
-                    预览选段
-                </button>
-                <button
                     :aria-expanded="isTrimming"
                     :disabled="busy"
                     class="button"
@@ -193,36 +162,21 @@ watch(completed, (clip) => {
                     {{ isTrimming ? '取消剪切' : '剪切' }}
                 </button>
                 <button
-                    :disabled="busy"
-                    class="button"
-                    @click="handleFile(savedVideoId ?? original.projectId, 'reveal')"
-                >
-                    <FolderOpen />
-                    打开文件夹
-                </button>
-                <button
-                    :disabled="busy"
-                    :title="savedVideoId ? '复制视频文件并关闭预览' : '导出选段并复制视频文件'"
-                    class="button"
-                    @click="confirmVideo(true)"
-                >
-                    <Copy />
-                    确认并复制
-                </button>
-                <button
-                    v-if="running"
+                    v-if="running && job"
                     :disabled="pending"
                     class="button"
                     @click="cancel"
                 >
-                    取消导出 · {{ job?.percent }}%
+                    取消导出
+                    <span v-if="job.clipCount > 1">{{ job.clipIndex }}/{{ job.clipCount }}</span>
+                    · {{ job.percent }}%
                 </button>
                 <button
                     v-else
                     :disabled="busy"
-                    :title="savedVideoId ? '视频已保存，关闭预览' : '另存选段为 MP4 并关闭预览'"
+                    :title="isTrimming ? '将所有片段分别保存到原片所在目录' : '视频已保存，关闭预览'"
                     class="button primary"
-                    @click="confirmVideo(false)"
+                    @click="confirmVideo"
                 >
                     <Check />
                     确认

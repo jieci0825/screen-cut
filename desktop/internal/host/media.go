@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -61,49 +61,37 @@ func (d *Desktop) serveOriginal(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "recording.mp4", time.Time{}, file)
 }
 
-// PlanClip 使用当前原片长度校验播放器选区。
-func (d *Desktop) PlanClip(projectID string, selection timeline.Range) (timeline.OutputPlan, error) {
-	// 预览和导出共用时间轴的区间规则。
+// ExportClips 将选中的片段按原片时间顺序分别保存到原片所在目录。
+func (d *Desktop) ExportClips(ctx context.Context, projectID string, selections []timeline.Range) (*export.JobSnapshot, error) {
+	// 先校验整个批次，不能只导出其中的有效片段。
 	original, err := d.original(projectID)
 	if err != nil {
-		return timeline.OutputPlan{}, err
+		return nil, err
 	}
-	return timeline.Clip(original.DurationUs, selection)
-}
-
-// ExportClip 通过系统对话框选择目标目录，取消选择时不创建任务。
-func (d *Desktop) ExportClip(ctx context.Context, projectID string, selection timeline.Range) (*export.JobSnapshot, error) {
-	// 先校验区间，避免无效选择也弹出文件对话框。
-	plan, err := d.PlanClip(projectID, selection)
+	plans, err := timeline.Clips(original.DurationUs, selections)
 	if err != nil {
 		return nil, err
 	}
 
-	// 单次导出选择的文件夹不写回录屏偏好。
-	directory, err := chooseDirectory(ctx, "选择视频保存位置", d.Preferences().Directory)
-	if err != nil || directory == "" {
-		return nil, err
-	}
-
-	// 单次导出可能选在另一块磁盘，按实际目标检查，取消时不创建任务。
+	// 使用原片的实际目录，保留用户设置的磁盘空间提醒。
 	if d.Preferences().Files.WarnLowSpace {
-		ok, err := confirmSpace(ctx, mygo.CallerWindow(ctx), directory, "导出")
+		ok, err := confirmSpace(ctx, mygo.CallerWindow(ctx), filepath.Dir(original.Path), "导出")
 		if err != nil || !ok {
 			return nil, err
 		}
 	}
 
-	// 对话框打开期间宿主可能已收到退出命令或切换原片。
+	// 空间检查期间宿主可能已收到退出命令或切换原片。
 	d.gate.Lock()
 	defer d.gate.Unlock()
 	if d.closing || ctx.Err() != nil || d.sessions.Snapshot().State != recording.Idle {
 		return nil, errors.New("当前无法开始导出")
 	}
-	original, err := d.original(projectID)
+	original, err = d.original(projectID)
 	if err != nil {
 		return nil, err
 	}
-	job, err := d.exports.Start(original, plan, directory)
+	job, err := d.exports.Start(original, plans)
 	return &job, err
 }
 
@@ -119,18 +107,8 @@ func (d *Desktop) CancelExport(jobID string) error {
 	return d.exports.Cancel(jobID)
 }
 
-// videoPath 只允许按宿主发放的标识定位或复制已保存的视频。
+// videoPath 为录制完成后的系统操作校验原片身份。
 func (d *Desktop) videoPath(id string) (string, error) {
-	// 已完成的导出可能在录屏目录之外，始终使用提交时的真实路径。
-	job := d.exports.Snapshot()
-	if job.State == "completed" && job.JobID == id {
-		info, err := os.Lstat(job.Path)
-		if err != nil || !info.Mode().IsRegular() {
-			return "", errors.New("无法找到导出的视频，请检查文件")
-		}
-		return job.Path, nil
-	}
-
 	// 沿用播放器对原片的身份校验。
 	original, err := d.original(id)
 	if err != nil {
@@ -144,7 +122,7 @@ func (d *Desktop) videoPath(id string) (string, error) {
 	return original.Path, nil
 }
 
-// Reveal 在系统文件管理器中定位原片或已完成的导出。
+// Reveal 在系统文件管理器中定位原片。
 func (d *Desktop) Reveal(id string) error {
 	// 选中实际文件，之后修改保存位置也能找到这次录屏。
 	path, err := d.videoPath(id)

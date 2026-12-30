@@ -3,9 +3,9 @@ import { onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
 import { desktopApi } from '../bridge'
 import { errorMessage } from '../format'
 
-import type { ClipRange, Original } from '../bridge'
+import type { Original } from '../bridge'
 
-/** 控制原片定位与单段播放，播放头位置来自媒体元素。 */
+/** 控制原片定位与播放，播放头位置来自媒体元素。 */
 export function usePlayer(original: Original) {
     const video = useTemplateRef<HTMLVideoElement>('video')
     const url = ref('')
@@ -14,38 +14,32 @@ export function usePlayer(original: Original) {
     const playing = ref(false)
     const playheadUs = ref(0)
     let frame = 0
-    let range: ClipRange | undefined
     let scrubbing = false
     let generation = 0
 
-    /** 停止预览，并使在途的选区校验请求失效。 */
+    /** 停止预览，并使之前的播放请求失效。 */
     function pause() {
         // 用户操作后不允许旧请求自动开始播放。
         generation++
-        range = undefined
         scrubbing = false
         cancelAnimationFrame(frame)
         video.value?.pause()
         playing.value = false
     }
 
-    /** 用浏览器解码时钟更新播放头，选段播完即暂停。 */
+    /** 用浏览器解码时钟更新播放头，原片播完即暂停。 */
     function sync() {
-        // 静止画面也可能跨过切点，不依赖收到新的视频帧。
+        // 拖动和定位期间保留用户选择的位置。
         const player = video.value
         if (!player || scrubbing || player.seeking) return
         const position = Math.round(player.currentTime * 1_000_000)
-        if (range && position >= range.endUs) {
-            seek(range.endUs)
-            return
-        }
         playheadUs.value = Math.min(original.durationUs, position)
 
         // 拖过片尾又移回时，迟到的 ended 事件不能中断刚恢复的播放。
         if (player.ended && playing.value) pause()
     }
 
-    /** 播放期间持续检查终点，后台窗口另由 timeupdate 同步。 */
+    /** 播放期间持续更新播放头，后台窗口另由 timeupdate 同步。 */
     function tick() {
         // 暂停和组件卸载时停止帧回调。
         sync()
@@ -59,14 +53,14 @@ export function usePlayer(original: Original) {
         if (video.value && ready.value) video.value.currentTime = us / 1_000_000
     }
 
-    /** 调整剪切点或播到选段终点后，停在对应画面。 */
+    /** 切换片段或调整剪切点后，停在对应画面。 */
     function seek(us: number) {
         // 调整剪切点后保持暂停，方便核对这一帧。
         pause()
         setPosition(us)
     }
 
-    /** 拖动时只暂停媒体，保留拖动前的播放意图和选段范围。 */
+    /** 拖动时只暂停媒体，保留拖动前的播放意图。 */
     function scrub(us?: number) {
         // 一次拖动可能触发多次输入，按下时只需中断一次。
         if (!scrubbing) {
@@ -89,8 +83,6 @@ export function usePlayer(original: Original) {
             return
         }
 
-        // 在选段内拖动仍遵守原终点，拖出选段后改为自由播放原片。
-        if (range && (position < range.startUs || position >= range.endUs)) range = undefined
         void resume()
     }
 
@@ -118,28 +110,14 @@ export function usePlayer(original: Original) {
         }
     }
 
-    /** 原片从当前位置播放，预览选段从宿主返回的起点播放到终点。 */
-    async function play(selection?: ClipRange) {
+    /** 从当前播放位置继续播放原片。 */
+    function play() {
         // 主动点击播放时才允许从片尾回到片头。
         if (!video.value || !ready.value) return
         pause()
         issue.value = ''
-        if (selection) {
-            // 等待选段校验期间若有拖动或暂停，不再覆盖新的播放位置。
-            const request = generation
-            try {
-                const plan = await desktopApi.planClip(original.projectId, { ...selection })
-                if (request !== generation || !plan.segments[0]) return
-                range = plan.segments[0]
-                setPosition(range.startUs)
-            } catch (error) {
-                if (request === generation) issue.value = errorMessage(error)
-                return
-            }
-        } else if (video.value.ended || playheadUs.value >= original.durationUs) {
-            setPosition(0)
-        }
-        await resume()
+        if (video.value.ended || playheadUs.value >= original.durationUs) setPosition(0)
+        void resume()
     }
 
     /** 无法解码时停止预览，仍允许导出。 */

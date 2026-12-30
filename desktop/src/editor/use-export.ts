@@ -7,8 +7,7 @@ import type { ClipRange, JobSnapshot } from '../bridge'
 
 interface ClipRequest {
     jobId: string
-    selection: ClipRange
-    shouldCopy: boolean
+    clips: ClipRange[]
 }
 
 /** 订阅当前原片的导出结果，重载后仍能取消正在运行的任务。 */
@@ -20,7 +19,7 @@ export function useExport(projectId: string) {
     const running = computed(() => job.value?.state === 'running')
     const completed = computed(() => {
         // 完成事件可能先于启动响应到达，只有本窗口提交的同一任务才能触发确认。
-        if (job.value?.state === 'completed' && job.value.jobId === request.value?.jobId) return request.value
+        if (job.value?.state === 'completed' && job.value.jobId === request.value?.jobId) return request.value.clips
     })
     let unsubscribe: (() => void) | undefined
 
@@ -32,20 +31,18 @@ export function useExport(projectId: string) {
         }
     }
 
-    /** 固定本次选区和复制意图，取消目录选择时保留当前选区。 */
-    async function save(selection: ClipRange, shouldCopy: boolean) {
-        // 在选择目录和编码期间只允许提交一次。
+    /** 将本次选中的所有片段作为一个任务提交。 */
+    async function save(clips: ClipRange[]) {
+        // 在检查磁盘空间和编码期间只允许提交一次。
         if (pending.value || running.value) return
         pending.value = true
         issue.value = ''
         try {
-            const range = { ...selection }
-            const next = await desktopApi.exportClip(projectId, range)
+            const next = await desktopApi.exportClips(projectId, clips)
             if (!next) return
             request.value = {
                 jobId: next.jobId,
-                selection: range,
-                shouldCopy,
+                clips,
             }
             accept(next)
         } catch (error) {

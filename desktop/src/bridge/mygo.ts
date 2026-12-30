@@ -53,9 +53,10 @@ export interface JobSnapshot {
   jobId: string;
   projectId: string;
   state: string;
+  clipIndex: number;
+  clipCount: number;
   percent: number;
   elapsedMs: number;
-  path: string;
   message: string;
 }
 
@@ -71,11 +72,6 @@ export interface Original {
   hasAudio: boolean;
   bytes: number;
   modified: string;
-}
-
-export interface OutputPlan {
-  segments: Range[];
-  durationUs: number;
 }
 
 export interface PreferenceView {
@@ -183,14 +179,12 @@ export const Desktop = {
   changeSaveDirectory: bind<[boolean], void>("Desktop.ChangeSaveDirectory", (reset: boolean) => [reset]),
   /** CopyVideo 将已保存的视频作为文件放到系统剪贴板。 */
   copyVideo: bind<[string], void>("Desktop.CopyVideo", (id: string) => [id]),
-  /** ExportClip 通过系统对话框选择目标目录，取消选择时不创建任务。 */
-  exportClip: bind<[string, Range], JobSnapshot | null>("Desktop.ExportClip", (projectID: string, selection: Range) => [projectID, selection]),
+  /** ExportClips 将选中的片段按原片时间顺序分别保存到原片所在目录。 */
+  exportClips: bind<[string, Range[]], JobSnapshot | null>("Desktop.ExportClips", (projectID: string, selections: Range[]) => [projectID, selections]),
   /** ExportStatus 获取最近一次导出进度或结果。 */
   exportStatus: bind<[], JobSnapshot>("Desktop.ExportStatus", () => []),
   /** OpenDirectory 从偏好设置打开当前录屏目录，首次使用时创建。 */
   openDirectory: bind<[], void>("Desktop.OpenDirectory", () => []),
-  /** PlanClip 使用当前原片长度校验播放器选区。 */
-  planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
   /** Preferences 返回已保存的偏好、目录状态和当前无法启用的快捷键。 */
   preferences: bind<[], PreferenceView>("Desktop.Preferences", () => []),
   /** PreviewURL 返回当前系统 WebView 识别的只读媒体地址。 */
@@ -199,7 +193,7 @@ export const Desktop = {
   recording: bind<[], Snapshot>("Desktop.Recording", () => []),
   /** RequestAccess 只在用户主动点击后申请权限，拒绝时让出桌面给系统设置。 */
   requestAccess: bind<[], void>("Desktop.RequestAccess", () => []),
-  /** Reveal 在系统文件管理器中定位原片或已完成的导出。 */
+  /** Reveal 在系统文件管理器中定位原片。 */
   reveal: bind<[string], void>("Desktop.Reveal", (id: string) => [id]),
   /** SelectDisplay 将预选面板移动到刚刚枚举的目标屏幕。 */
   selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
