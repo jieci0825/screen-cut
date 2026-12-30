@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { onMounted, reactive, ref, shallowRef } from 'vue'
 import {
     AppWindow,
-    Bell,
     CalendarDays,
     CircleCheck,
     CirclePause,
     CircleStop,
     Clock3,
-    Film,
     Folder,
     Frame,
     Gauge,
@@ -28,7 +26,7 @@ import {
 } from 'lucide-vue-next'
 
 import { desktopApi } from './bridge'
-import { errorMessage, formatRecordingInfo } from './format'
+import { errorMessage } from './format'
 import DurationSelect from './preferences/duration-select.vue'
 import FilenameRule from './preferences/filename-rule.vue'
 import InputPreview from './preferences/input-preview.vue'
@@ -37,11 +35,7 @@ import SettingRow from './preferences/setting-row.vue'
 import ShortcutField from './preferences/shortcut-field.vue'
 import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPTIONS } from './recording-options'
 
-import type { CompletionAction, PreferenceView, RecordingSettings, RecordingSnapshot } from './bridge'
-
-const props = defineProps<{
-    view: RecordingSnapshot
-}>()
+import type { CompletionAction, PreferenceView, RecordingSettings } from './bridge'
 
 const SECTIONS = [
     {
@@ -100,7 +94,6 @@ const issue = ref('')
 const preview = reactive({
     mode: '全屏',
     rememberRegion: false,
-    notify: true,
     groupByDate: false,
     warnLowSpace: true,
 })
@@ -111,14 +104,6 @@ const effects = reactive({
     keyContent: '全部按键',
     keyDuration: '1 秒',
     keySize: '中',
-})
-
-const originalName = computed(() => props.view.original?.path.split(/[\\/]/).pop() || '暂无录屏')
-const originalInfo = computed(() => {
-    // 只展示本次启动后最近保存的原片信息。
-    const original = props.view.original
-    if (!original) return '本次启动后还没有保存录屏。'
-    return formatRecordingInfo(original)
 })
 
 /** 从宿主读取真实偏好，设置窗口本身不请求录屏权限。 */
@@ -177,8 +162,8 @@ function isCompletionAction(value: unknown): value is CompletionAction {
 }
 
 /** 操作成功后再更新界面，避免写入失败时显示错误的偏好。 */
-async function perform(action: 'completion' | 'directory' | 'changeDirectory' | 'edit', value?: string | boolean) {
-    // 目录、原片和偏好仍由宿主管理，等待上一次操作完成再提交。
+async function perform(action: 'completion' | 'directory' | 'changeDirectory', value?: string | boolean) {
+    // 等待上一次目录操作或偏好写入完成再提交。
     if (!settings.value || pending.value) return
     issue.value = ''
     pending.value = true
@@ -189,8 +174,6 @@ async function perform(action: 'completion' | 'directory' | 'changeDirectory' | 
             // 系统选择器取消时，重新读取的仍是原来的目录。
             await desktopApi.changeSaveDirectory(value === true)
             settings.value = await desktopApi.preferences()
-        } else if (action === 'edit') {
-            await desktopApi.openEditor()
         } else if (action === 'completion' && isCompletionAction(value)) {
             // 保存成功后才切换选中项，失败时继续显示之前的操作。
             await desktopApi.setCompletionAction(value)
@@ -383,7 +366,7 @@ onMounted(loadPreferences)
             </section>
 
             <section v-show="active.id === 'completion'">
-                <h2>保存与通知</h2>
+                <h2>保存录屏</h2>
                 <div class="group">
                     <SettingRow
                         :model-value="settings.completionAction"
@@ -394,29 +377,6 @@ onMounted(loadPreferences)
                         :disabled="pending"
                         @update:model-value="perform('completion', $event)"
                     />
-                    <SettingRow
-                        v-model="preview.notify"
-                        :icon="Bell"
-                        label="录制完成通知"
-                        hint="成功保存录屏后发送系统通知。"
-                    />
-                </div>
-
-                <h2>上次录屏</h2>
-                <div class="group">
-                    <SettingRow
-                        :icon="Film"
-                        :label="originalName"
-                        :hint="originalInfo"
-                    >
-                        <button
-                            :disabled="pending || !view.original || view.state !== 'idle'"
-                            class="button"
-                            @click="perform('edit')"
-                        >
-                            剪辑上次录屏
-                        </button>
-                    </SettingRow>
                 </div>
             </section>
 

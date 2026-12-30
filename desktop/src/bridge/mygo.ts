@@ -133,8 +133,6 @@ export const Desktop = {
   exportStatus: bind<[], JobSnapshot>("Desktop.ExportStatus", () => []),
   /** OpenDirectory 从偏好设置打开当前录屏目录，首次使用时创建。 */
   openDirectory: bind<[], void>("Desktop.OpenDirectory", () => []),
-  /** OpenEditor 允许用户从偏好设置手动剪辑最近一段已保存的录屏。 */
-  openEditor: bind<[], void>("Desktop.OpenEditor", () => []),
   /** PlanClip 使用当前原片长度校验播放器选区。 */
   planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
   /** Preferences 返回已保存的偏好和当前录屏目录能否恢复默认。 */

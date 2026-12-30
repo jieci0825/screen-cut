@@ -4,8 +4,8 @@ import PreferencesPanel from './preferences-panel.vue'
 import RecorderPanel from './recorder/recorder-panel.vue'
 import { useRecording } from './recorder/use-recording'
 
-const { view, issue, connect } = useRecording()
 const page = new URLSearchParams(location.search).get('view')
+const { view, issue, connect } = page === 'editor' ? useRecording() : {}
 const appName = import.meta.env.DEV ? 'Screen Cut Dev' : 'Screen Cut'
 
 // 宿主只为用户打开的功能创建窗口，网页重载不会发起录制或自动剪辑。
@@ -20,13 +20,10 @@ if (page === 'preferences') {
 </script>
 
 <template>
-    <PreferencesPanel
-        v-if="page === 'preferences' && view"
-        :view="view"
-    />
-    <main v-else-if="page === 'editor' || page === 'preferences'">
+    <PreferencesPanel v-if="page === 'preferences'" />
+    <main v-else-if="page === 'editor'">
         <EditorPanel
-            v-if="page === 'editor' && view?.original"
+            v-if="view?.original"
             :key="view.original.projectId"
             :original="view.original"
             :view="view"

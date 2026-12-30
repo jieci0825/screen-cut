@@ -251,21 +251,6 @@ func (d *Desktop) showPreferences() {
 	})
 }
 
-// OpenEditor 允许用户从偏好设置手动剪辑最近一段已保存的录屏。
-func (d *Desktop) OpenEditor() error {
-	// 只打开当前可用原片，避免与刚启动的录制争用同一预览地址。
-	var err error
-	mygo.RunOnMain(func() {
-		view := d.sessions.Snapshot()
-		if view.Original == nil || view.State != recording.Idle || d.recorder != nil {
-			err = errors.New("当前没有可剪辑的录屏")
-			return
-		}
-		d.showEditor()
-	})
-	return err
-}
-
 // showEditor 将剪辑器作为单独的常规窗口，关闭时直接销毁播放器。
 func (d *Desktop) showEditor() {
 	showWindow(&d.editor, mygo.WindowOptions{
