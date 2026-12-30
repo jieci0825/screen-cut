@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
-import { Check, Pause, Play, Scissors, Volume2, VolumeOff } from 'lucide-vue-next'
+import { Check, Copy, FolderOpen, Pause, Play, Scissors, Volume2, VolumeOff } from 'lucide-vue-next'
 import { currentWindow } from 'mygo-runtime'
 
+import { desktopApi } from '../bridge'
 import { errorMessage, formatRecordingInfo, formatTime } from '../format'
 import ClipTimeline from './clip-timeline.vue'
 import { useExport } from './use-export'
@@ -38,33 +39,45 @@ const fullRange: ClipRange = {
 
 const clips = shallowRef<ClipRange[]>([])
 const isMuted = ref(false)
-const closing = ref(false)
-const closeIssue = ref('')
+const filePending = ref(false)
+const fileIssue = ref('')
 
 const filename = computed(() => props.original.path.split(/[\\/]/).pop())
 const isTrimming = computed(() => clips.value.length > 0)
-const busy = computed(() => closing.value || pending.value || running.value)
-const issue = computed(() => closeIssue.value || exportIssue.value || job.value?.message || playerIssue.value)
+const busy = computed(() => filePending.value || pending.value || running.value)
+const issue = computed(() => fileIssue.value || exportIssue.value || job.value?.message || playerIssue.value)
 
 /** 切换剪切工具，保留当前播放位置。 */
 function toggleTrimming() {
     // 初次剪切默认选中全片，取消时清空全部选区。
     pause()
+    fileIssue.value = ''
     clips.value = isTrimming.value ? [] : [fullRange]
 }
 
-/** 原片已保存或整批导出成功后关闭窗口。 */
-async function closeEditor() {
-    // 关窗失败时保留当前草稿，方便重试。
-    if (closing.value) return
-    closing.value = true
-    closeIssue.value = ''
+/** 在预览时定位或复制原片，确认完成后关闭窗口。 */
+async function handleFile(action: 'reveal' | 'copy' | 'close') {
+    // 系统操作完成前避免重复点击。
+    if (filePending.value) return
+    filePending.value = true
+    fileIssue.value = ''
     try {
+        // 在文件夹中选中原片后保留预览窗口。
+        if (action === 'reveal') {
+            await desktopApi.reveal(props.original.projectId)
+            return
+        }
+
+        // 复制成功后才关闭预览，失败时可在原窗口重试。
+        if (action === 'copy') {
+            pause()
+            await desktopApi.copyVideo(props.original.projectId)
+        }
         await currentWindow.close()
     } catch (error) {
-        closeIssue.value = errorMessage(error)
+        fileIssue.value = errorMessage(error)
     } finally {
-        closing.value = false
+        filePending.value = false
     }
 }
 
@@ -73,14 +86,14 @@ function confirmVideo() {
     // 每次编辑都会替换片段数组，重试关窗时不用重复导出同一批片段。
     if (busy.value) return
     pause()
-    closeIssue.value = ''
-    if (!isTrimming.value || completed.value === clips.value) void closeEditor()
+    fileIssue.value = ''
+    if (!isTrimming.value || completed.value === clips.value) void handleFile('close')
     else void save(clips.value)
 }
 
 watch(completed, (saved) => {
     // 取消或失败时保留选区，只有本窗口发起的导出全部成功才关窗。
-    if (saved) void closeEditor()
+    if (saved) void handleFile('close')
 })
 </script>
 
@@ -161,6 +174,25 @@ watch(completed, (saved) => {
                     <Scissors />
                     {{ isTrimming ? '取消剪切' : '剪切' }}
                 </button>
+                <template v-if="!isTrimming">
+                    <button
+                        :disabled="busy"
+                        class="button"
+                        @click="handleFile('reveal')"
+                    >
+                        <FolderOpen />
+                        打开文件夹
+                    </button>
+                    <button
+                        :disabled="busy"
+                        title="复制原片并关闭预览"
+                        class="button"
+                        @click="handleFile('copy')"
+                    >
+                        <Copy />
+                        确认并复制
+                    </button>
+                </template>
                 <button
                     v-if="running && job"
                     :disabled="pending"
