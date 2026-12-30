@@ -29,8 +29,9 @@ func (action CompletionAction) valid() bool {
 	return action == saveOnly || action == openEditor || action == revealInFolder || action == copyToClipboard
 }
 
-// Preferences 保存录制默认值、保存位置和完成后的动作。
+// Preferences 保存提示音、录制默认值、保存位置和完成后的动作。
 type Preferences struct {
+	PlaySound        bool               `json:"playSound"`
 	CompletionAction CompletionAction   `json:"completionAction"`
 	Recording        recording.Settings `json:"recording"`
 	Directory        string             `json:"directory"`
@@ -38,19 +39,20 @@ type Preferences struct {
 
 // loadPreferences 读取用户偏好并兼容旧版自动剪辑开关。
 func (d *Desktop) loadPreferences() {
-	// 配置文件不可用时使用默认值，单个字段异常时保留其他可读设置。
+	var saved struct {
+		Preferences
+		AutoOpenEditor bool `json:"autoOpenEditor"`
+	}
+	// 首次使用和旧配置默认开启提示音，用户显式关闭时保留 false。
+	saved.PlaySound = true
 	if data, err := os.ReadFile(d.settingsPath); err == nil {
-		var saved struct {
-			Preferences
-			AutoOpenEditor bool `json:"autoOpenEditor"`
-		}
 		_ = json.Unmarshal(data, &saved)
-		d.prefs = saved.Preferences
+	}
+	d.prefs = saved.Preferences
 
-		// 旧配置只在缺少新选项时生效，下次保存只写入新的操作。
-		if d.prefs.CompletionAction == "" && saved.AutoOpenEditor {
-			d.prefs.CompletionAction = openEditor
-		}
+	// 旧配置只在缺少新选项时生效，下次保存只写入新的操作。
+	if d.prefs.CompletionAction == "" && saved.AutoOpenEditor {
+		d.prefs.CompletionAction = openEditor
 	}
 	if !d.prefs.CompletionAction.valid() {
 		d.prefs.CompletionAction = saveOnly
@@ -125,6 +127,16 @@ func (d *Desktop) ChangeSaveDirectory(ctx context.Context, reset bool) error {
 	defer d.gate.Unlock()
 	next := d.prefs
 	next.Directory = directory
+	return d.savePreferences(next)
+}
+
+// SetPlaySound 保存开始和停止录制时的提示音开关。
+func (d *Desktop) SetPlaySound(enabled bool) error {
+	// 只更新提示音，不改变录制时选择的音源。
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	next := d.prefs
+	next.PlaySound = enabled
 	return d.savePreferences(next)
 }
 

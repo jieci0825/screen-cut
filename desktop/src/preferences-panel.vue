@@ -98,7 +98,6 @@ const issue = ref('')
 
 // 仍处于预览阶段的选项不写入录制偏好。
 const preview = reactive({
-    playSound: true,
     mode: '全屏',
     rememberRegion: false,
     notify: true,
@@ -130,6 +129,24 @@ async function loadPreferences() {
         settings.value = await desktopApi.preferences()
     } catch (error) {
         issue.value = errorMessage(error)
+    }
+}
+
+/** 保存录制提示音，写入失败时将开关恢复到原来的状态。 */
+async function savePlaySound(enabled: unknown) {
+    // 复选框会随点按立即切换，保存期间禁止重复提交。
+    if (!settings.value || pending.value || typeof enabled !== 'boolean') return
+    const previous = settings.value.playSound
+    settings.value.playSound = enabled
+    issue.value = ''
+    pending.value = true
+    try {
+        await desktopApi.setPlaySound(enabled)
+    } catch (error) {
+        settings.value.playSound = previous
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
     }
 }
 
@@ -234,10 +251,12 @@ onMounted(loadPreferences)
                 <h2>声音</h2>
                 <div class="group">
                     <SettingRow
-                        v-model="preview.playSound"
+                        :model-value="settings.playSound"
                         :icon="Volume2"
                         label="录制提示音"
                         hint="开始和停止录制时播放提示音。"
+                        :disabled="pending"
+                        @update:model-value="savePlaySound"
                     />
                 </div>
             </section>

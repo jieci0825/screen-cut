@@ -50,6 +50,7 @@ export interface OutputPlan {
 }
 
 export interface PreferenceView {
+  playSound: boolean;
   completionAction: CompletionAction;
   recording: Settings;
   directory: string;
@@ -150,6 +151,8 @@ export const Desktop = {
   selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
   /** SetCompletionAction 保存录制成功后要执行的操作。 */
   setCompletionAction: bind<[CompletionAction], void>("Desktop.SetCompletionAction", (action: CompletionAction) => [action]),
+  /** SetPlaySound 保存开始和停止录制时的提示音开关。 */
+  setPlaySound: bind<[boolean], void>("Desktop.SetPlaySound", (enabled: boolean) => [enabled]),
   /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */
   setRecordingDefaults: bind<[Settings], void>("Desktop.SetRecordingDefaults", (settings: Settings) => [settings]),
   /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */

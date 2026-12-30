@@ -130,6 +130,13 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 	changed := view.State != previous.State || view.SessionID != previous.SessionID
 	if changed {
 		d.tray.SetMenu(d.menu(view))
+
+		// 首帧写入后才提示开始。启动快照迟到时用会话标识区分新录制和暂停后继续。
+		started := view.State == recording.Recording &&
+			(previous.State == recording.Starting || previous.SessionID != view.SessionID)
+		if started && d.Preferences().PlaySound {
+			recordingStartSound.Play()
+		}
 	}
 	if view.State != recording.Idle {
 		if previous.State == recording.Idle {
@@ -172,10 +179,16 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 	}
 	d.gate.Lock()
 	closing := d.closing
+	playSound := d.prefs.PlaySound
 	action := d.prefs.CompletionAction
 	d.gate.Unlock()
 	if closing {
 		return
+	}
+
+	// 手动停止和定时停止都在原片保存成功后提示一次。
+	if playSound {
+		recordingStopSound.Play()
 	}
 
 	// 剪辑窗口自行展示录制警告，文件校验和系统操作放到后台执行。
