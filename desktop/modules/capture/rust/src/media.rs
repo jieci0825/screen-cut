@@ -1,15 +1,22 @@
 //! Media Foundation 编码与回读，所有 COM 对象都在创建它们的工作线程上释放。
 use crate::key_overlay::{KeyOverlay, KeyTarget};
-use crate::mygo::{Media, Stats};
+use crate::mygo::{Media, Request, Stats};
 use crate::recorder::{Message, Picture, Progress};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows::core::{Result as WinResult, GUID, HSTRING};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGR, IWICImagingFactory, WICBitmapInterpolationModeFant,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt64};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 
-const FRAME_TICKS: i64 = 10_000_000 / 30;
+pub(super) const MAX_EDGE: i64 = 3840;
+pub(super) const MAX_PIXELS: i64 = 3840 * 2160;
+pub(super) const TICKS_PER_SECOND: i64 = 10_000_000;
 const REPORT_INTERVAL: Duration = Duration::from_millis(400);
 
 /// 读取与 WGC 的 SystemRelativeTime 同源的 100 纳秒时钟。
@@ -71,13 +78,48 @@ pub fn inspect(path: &str) -> WinResult<Media> {
 
 struct Sink {
     writer: IMFSinkWriter,
+    imaging: Option<IWICImagingFactory>,
     stream: u32,
     width: u32,
     height: u32,
+    frame_ticks: i64,
+    duration_limit: i64,
+}
+
+/// 按裁剪后的首帧计算固定画布，竖屏和横屏共用长短边约束。
+fn output_size(picture: &Picture, resolution: &str) -> Result<(u32, u32), String> {
+    // 原画不接受隐式缩小，设备上限适用于实际收到的像素。
+    let width = f64::from(picture.width);
+    let height = f64::from(picture.height);
+    let (long, short) = (width.max(height), width.min(height));
+    let scale = match resolution {
+        "720p" => (1280.0 / long).min(720.0 / short),
+        "1080p" => (1920.0 / long).min(1080.0 / short),
+        "1440p" => (2560.0 / long).min(1440.0 / short),
+        "original" => 1.0,
+        _ => return Err("请重新选择录制画质。".into()),
+    };
+
+    // 不放大小画面，补齐奇数边后再次核对实际尺寸。
+    if scale >= 1.0 {
+        let padded_width = (picture.width + 1) & !1;
+        let padded_height = (picture.height + 1) & !1;
+        if i64::from(padded_width.max(padded_height)) > MAX_EDGE
+            || i64::from(padded_width) * i64::from(padded_height) > MAX_PIXELS
+        {
+            return Err("当前范围无法使用原画，请改选超清或缩小录制范围。".into());
+        }
+        return Ok((padded_width, padded_height));
+    }
+
+    // 等比缩小后消除边界浮点误差，向下对齐到偶数。
+    let w = (width * scale + 1e-7) as u32 & !1;
+    let h = (height * scale + 1e-7) as u32 & !1;
+    Ok((w.max(2), h.max(2)))
 }
 
 /// 创建等比例像素、逐行扫描的视频格式，分辨率和帧率按 MF 的高低位约定打包。
-fn video_type(format: &GUID, width: u32, height: u32) -> WinResult<IMFMediaType> {
+fn video_type(format: &GUID, width: u32, height: u32, frame_rate: u32) -> WinResult<IMFMediaType> {
     // BGRA 输入和 H.264 输出共用同一固定画布。
     unsafe {
         let media = MFCreateMediaType()?;
@@ -85,43 +127,95 @@ fn video_type(format: &GUID, width: u32, height: u32) -> WinResult<IMFMediaType>
         media.SetGUID(&MF_MT_SUBTYPE, format)?;
         media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(width) << 32) | u64::from(height))?;
-        media.SetUINT64(&MF_MT_FRAME_RATE, (30 << 32) | 1)?;
+        media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(frame_rate) << 32) | 1)?;
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
         Ok(media)
     }
 }
 
+/// 根据实际输出像素和录制帧率计算 H.264 目标平均码率。
+fn video_bitrate(request: &Request, pixels: u64) -> u32 {
+    // 与剪辑导出共用 30 FPS 基准，小选区按像素数降低上限。
+    let bitrate_1080p = (pixels * 7).min(8_000_000);
+    let base = match request.resolution.as_str() {
+        "720p" => bitrate_1080p.min(5_000_000),
+        "1080p" => bitrate_1080p,
+        // 超清和原画都按每像素每帧 0.15 bit 计算，以高清档码率保底。
+        _ => bitrate_1080p.max(pixels * 9 / 2),
+    };
+
+    // 所有档位在 60 FPS 下增加一半码率，并保留小选区的录制下限。
+    let bitrate = if request.frame_rate == 60 { base * 3 / 2 } else { base };
+    bitrate.max(350_000) as u32
+}
+
 impl Sink {
-    /// 按首帧像素尺寸建立一个无音轨的 H.264 MP4。
-    fn open(path: &str, picture: &Picture) -> WinResult<Self> {
-        // 奇数尺寸只在右侧或底部补一个像素，超大窗口等比缩小。
-        let scale = (3840.0 / f64::from(picture.width.max(picture.height)))
-            .min((8_294_400.0 / (f64::from(picture.width) * f64::from(picture.height))).sqrt())
-            .min(1.0);
-        let width = ((f64::from(picture.width) * scale).ceil() as u32 + 1) & !1;
-        let height = ((f64::from(picture.height) * scale).ceil() as u32 + 1) & !1;
+    /// 按本次选择建立视频轨，使用固定的帧率、画布和时长上限。
+    fn open(request: &Request, width: u32, height: u32) -> WinResult<Self> {
+        // 以实际编码尺寸计算视频预算，定时关闭时允许持续写入。
+        let frame_rate = request.frame_rate as u32;
+        let bitrate = video_bitrate(request, u64::from(width) * u64::from(height));
+        let duration_limit = if request.duration_seconds > 0 {
+            request.duration_seconds * TICKS_PER_SECOND
+        } else {
+            i64::MAX
+        };
 
         // 允许系统选择硬件转换器，正行距表示画面由上向下排列。
         unsafe {
+            // 仅在缩小录制档位使用系统图像组件，初始化失败时仍能录制。
+            let imaging = if request.resolution == "original" {
+                None
+            } else {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            };
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 1)?;
             if let Some(attrs) = &attributes {
                 attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             }
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, attributes.as_ref())?;
-            let output = video_type(&MFVideoFormat_H264, width, height)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, (width * height * 132 / 100).max(350_000))?;
+            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(request.path.as_str()), None, attributes.as_ref())?;
+            let output = video_type(&MFVideoFormat_H264, width, height, frame_rate)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             let stream = writer.AddStream(&output)?;
-            let input = video_type(&MFVideoFormat_RGB32, width, height)?;
+            let input = video_type(&MFVideoFormat_RGB32, width, height, frame_rate)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
             writer.SetInputMediaType(stream, &input, None)?;
             writer.BeginWriting()?;
             Ok(Self {
                 writer,
+                imaging,
                 stream,
                 width,
                 height,
+                frame_ticks: TICKS_PER_SECOND / request.frame_rate,
+                duration_limit,
             })
+        }
+    }
+
+    /// 用覆盖区域内的像素加权缩小画面，避免跳过文字的细笔画。
+    fn downscale(
+        &self,
+        imaging: &IWICImagingFactory,
+        picture: &Picture,
+        width: u32,
+        height: u32,
+        output: &mut [u8],
+    ) -> WinResult<()> {
+        // 采集和编码都使用连续的四字节像素，按 RGB32 处理时忽略透明通道。
+        unsafe {
+            let bitmap = imaging.CreateBitmapFromMemory(
+                picture.width,
+                picture.height,
+                &GUID_WICPixelFormat32bppBGR,
+                picture.width * 4,
+                &picture.pixels,
+            )?;
+            // WIC 缩放器只能初始化一次，每帧复用工厂并直接写入目标画布。
+            let scaler = imaging.CreateBitmapScaler()?;
+            scaler.Initialize(&bitmap, width, height, WICBitmapInterpolationModeFant)?;
+            scaler.CopyPixels(std::ptr::null(), self.width * 4, output)
         }
     }
 
@@ -134,20 +228,28 @@ impl Sink {
             return picture.pixels;
         }
         let mut output = vec![0; width * height * 4];
-        if src_w.abs_diff(width) <= 1 && src_h.abs_diff(height) <= 1 {
-            let bytes = src_w.min(width) * 4;
+        if (src_w..=src_w + 1).contains(&width) && (src_h..=src_h + 1).contains(&height) {
+            let bytes = src_w * 4;
             for (src, dst) in picture.pixels.chunks_exact(src_w * 4).zip(output.chunks_exact_mut(width * 4)) {
                 dst[..bytes].copy_from_slice(&src[..bytes]);
             }
             return output;
         }
 
-        // 只在来源实际改变尺寸时按比例重采样，空白区域保留黑色。
+        // 降低分辨率或窗口改变尺寸时按比例重采样，空白区域保留黑色。
         let scale = (width as f64 / src_w as f64).min(height as f64 / src_h as f64);
-        let draw_w = (src_w as f64 * scale) as usize;
-        let draw_h = (src_h as f64 * scale) as usize;
+        let draw_w = ((src_w as f64 * scale).round() as usize).clamp(1, width);
+        let draw_h = ((src_h as f64 * scale).round() as usize).clamp(1, height);
         let left = (width - draw_w) / 2;
         let top = (height - draw_h) / 2;
+        if let Some(imaging) = self.imaging.as_ref().filter(|_| scale < 1.0) {
+            let dst = &mut output[(top * width + left) * 4..];
+            if self.downscale(imaging, &picture, draw_w as u32, draw_h as u32, dst).is_ok() {
+                return output;
+            }
+        }
+
+        // 原画模式下调整窗口大小或系统缩放不可用时，沿用原有的逐点采样。
         for y in 0..draw_h {
             let row = y * src_h / draw_h * src_w;
             for x in 0..draw_w {
@@ -177,20 +279,27 @@ impl Sink {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(timestamp)?;
-            sample.SetSampleDuration(FRAME_TICKS)?;
+            sample.SetSampleDuration(self.frame_ticks.min(self.duration_limit - timestamp))?;
             self.writer.WriteSample(self.stream, &sample)
         }
     }
 }
 
 /// 以首帧为零点编码，静止时按需更新键帽，停止时补一张尾帧。
-pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, target: KeyTarget) -> Result<Stats, String> {
+pub fn encode(
+    request: &Request,
+    receiver: Receiver<Message>,
+    progress: &Progress,
+    target: KeyTarget,
+) -> Result<Stats, String> {
     // 没有任何画面时不创建空 MP4。
     let Ok(Message::Frame(first)) = receiver.recv() else {
         return Err("没有收到画面，请检查录制目标是否可用".into());
     };
     let _runtime = Runtime::enter().map_err(|e| e.to_string())?;
-    let sink = Sink::open(path, &first).map_err(|e| e.to_string())?;
+    let (width, height) = output_size(&first, &request.resolution)?;
+    let sink = Sink::open(request, width, height)
+        .map_err(|e| format!("无法初始化视频编码器，请检查保存位置或降低画质、帧率。{e}"))?;
     let mut origin = first.timestamp;
     let mut resumed_at = origin;
     let mut paused_at = None;
@@ -201,6 +310,7 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
     let mut keys = progress.show_keys().then(KeyOverlay::default);
     let mut stats = Stats {
         frames: 1,
+        elapsed_us: (capture_time() - origin).clamp(0, sink.duration_limit) / 10,
         ..Default::default()
     };
     progress.report(stats.clone(), String::new());
@@ -231,6 +341,10 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
                     continue;
                 }
                 let next = frame.timestamp - origin;
+                // 收到宿主停止命令前，丢弃跨过定时终点的在途画面。
+                if next.max(submitted + 1) >= sink.duration_limit {
+                    continue;
+                }
                 last = sink.fit(frame);
                 submitted = next.max(submitted + 1);
                 sink.write(&last, submitted, keys.as_mut()).map_err(|e| e.to_string())?;
@@ -241,7 +355,7 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
             Ok(Message::SetPaused(paused, reply)) => {
                 // 以暂停时的媒体进度接续下一段，前面的停顿已经包含在零点偏移中。
                 let now = capture_time();
-                let elapsed = paused_at.unwrap_or(now) - origin;
+                let elapsed = (paused_at.unwrap_or(now) - origin).min(sink.duration_limit);
                 if paused && paused_at.is_none() {
                     paused_at = Some(now);
                     if let Some(overlay) = &mut keys {
@@ -260,24 +374,26 @@ pub fn encode(path: &str, receiver: Receiver<Message>, progress: &Progress, targ
             Err(RecvTimeoutError::Disconnected) => break capture_time(),
             Err(RecvTimeoutError::Timeout) => {
                 // 给在途的窗口画面留一帧时间，键帽补帧不计入源窗口的更新统计。
-                let next = capture_time() - origin - FRAME_TICKS;
-                if next >= submitted + FRAME_TICKS && keys.as_ref().is_some_and(|overlay| overlay.dirty) {
+                let next = (capture_time() - origin).min(sink.duration_limit) - sink.frame_ticks;
+                if next >= submitted + sink.frame_ticks && keys.as_ref().is_some_and(|overlay| overlay.dirty) {
                     sink.write(&last, next, keys.as_mut()).map_err(|e| e.to_string())?;
                     submitted = next;
                 }
             }
         }
         if paused_at.is_none() && Instant::now() >= report_at {
-            stats.elapsed_us = (capture_time() - origin) / 10;
+            stats.elapsed_us = (capture_time() - origin).min(sink.duration_limit) / 10;
             progress.report(stats.clone(), String::new());
             report_at = Instant::now() + REPORT_INTERVAL;
         }
     };
 
     // 保留最后一张静止画面的显示区间，等待封装完成再交还路径。
-    let duration = (paused_at.unwrap_or(end) - origin).max(submitted + FRAME_TICKS);
-    if duration - submitted > FRAME_TICKS {
-        sink.write(&last, duration - FRAME_TICKS, keys.as_mut()).map_err(|e| e.to_string())?;
+    let duration = (paused_at.unwrap_or(end) - origin)
+        .max(submitted + sink.frame_ticks)
+        .min(sink.duration_limit);
+    if duration - submitted > sink.frame_ticks {
+        sink.write(&last, duration - sink.frame_ticks, keys.as_mut()).map_err(|e| e.to_string())?;
     }
     unsafe { sink.writer.Finalize() }.map_err(|e| e.to_string())?;
     stats.elapsed_us = duration / 10;

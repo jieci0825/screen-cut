@@ -14,14 +14,16 @@ export function usePlayer(original: Original) {
     const playing = ref(false)
     const playheadUs = ref(0)
     let frame = 0
-    let endUs: number | undefined
+    let range: ClipRange | undefined
+    let scrubbing = false
     let generation = 0
 
     /** 停止预览，并使在途的选区校验请求失效。 */
     function pause() {
         // 用户操作后不允许旧请求自动开始播放。
         generation++
-        endUs = undefined
+        range = undefined
+        scrubbing = false
         cancelAnimationFrame(frame)
         video.value?.pause()
         playing.value = false
@@ -31,13 +33,16 @@ export function usePlayer(original: Original) {
     function sync() {
         // 静止画面也可能跨过切点，不依赖收到新的视频帧。
         const player = video.value
-        if (!player || player.seeking) return
+        if (!player || scrubbing || player.seeking) return
         const position = Math.round(player.currentTime * 1_000_000)
-        if (endUs !== undefined && position >= endUs) {
-            seek(endUs)
+        if (range && position >= range.endUs) {
+            seek(range.endUs)
             return
         }
         playheadUs.value = Math.min(original.durationUs, position)
+
+        // 拖过片尾又移回时，迟到的 ended 事件不能中断刚恢复的播放。
+        if (player.ended && playing.value) pause()
     }
 
     /** 播放期间持续检查终点，后台窗口另由 timeupdate 同步。 */
@@ -47,12 +52,46 @@ export function usePlayer(original: Original) {
         if (playing.value) frame = requestAnimationFrame(tick)
     }
 
-    /** 暂停并把原片定位到指定的微秒位置。 */
-    function seek(us: number) {
+    /** 让播放头和原片画面一起定位到目标时间。 */
+    function setPosition(us: number) {
         // 拖动期间立即更新滑块，等待 seeked 后再用真实时间校准。
-        pause()
         playheadUs.value = us
         if (video.value && ready.value) video.value.currentTime = us / 1_000_000
+    }
+
+    /** 调整剪切点或播到选段终点后，停在对应画面。 */
+    function seek(us: number) {
+        // 调整剪切点后保持暂停，方便核对这一帧。
+        pause()
+        setPosition(us)
+    }
+
+    /** 拖动时只暂停媒体，保留拖动前的播放意图和选段范围。 */
+    function scrub(us?: number) {
+        // 一次拖动可能触发多次输入，按下时只需中断一次。
+        if (!scrubbing) {
+            scrubbing = true
+            generation++
+            cancelAnimationFrame(frame)
+            video.value?.pause()
+        }
+        if (us !== undefined) setPosition(us)
+    }
+
+    /** 松手时从落点续播，原本暂停或拖到片尾时保持暂停。 */
+    function finishScrub() {
+        // change 和指针释放可能先后到达，只有第一次可以恢复播放。
+        if (!scrubbing) return
+        scrubbing = false
+        const position = playheadUs.value
+        if (!playing.value || document.hidden || position >= original.durationUs) {
+            pause()
+            return
+        }
+
+        // 在选段内拖动仍遵守原终点，拖出选段后改为自由播放原片。
+        if (range && (position < range.startUs || position >= range.endUs)) range = undefined
+        void resume()
     }
 
     /** 元数据就绪时恢复加载期间拖到的位置。 */
@@ -62,33 +101,45 @@ export function usePlayer(original: Original) {
         if (video.value && playheadUs.value > 0) video.value.currentTime = playheadUs.value / 1_000_000
     }
 
-    /** 原片按当前位置继续，预览选段从宿主返回的起点播放到终点。 */
-    async function play(selection?: ClipRange) {
-        // 同一时刻只保留一个有效的播放请求。
+    /** 直接从当前定位处播放，忽略被下一次操作打断的异步结果。 */
+    async function resume() {
+        // play 会等待定位后的画面可用，连续拖动时也能保留播放意图。
         const player = video.value
         if (!player || !ready.value) return
-        pause()
         const request = generation
-        issue.value = ''
+        playing.value = true
         try {
-            if (selection) {
-                const plan = await desktopApi.planClip(original.projectId, { ...selection })
-                const segment = plan.segments[0]
-                if (request !== generation || !segment) return
-                endUs = segment.endUs
-                player.currentTime = segment.startUs / 1_000_000
-            } else if (player.ended || playheadUs.value >= original.durationUs) {
-                player.currentTime = 0
-            }
-
-            // play 会等待定位后的画面可用，避免使用墙钟推算预览时间。
             await player.play()
-            if (request !== generation) return
-            playing.value = true
-            tick()
+            if (request === generation) tick()
         } catch (error) {
-            if (request === generation) issue.value = errorMessage(error)
+            if (request !== generation) return
+            pause()
+            issue.value = errorMessage(error)
         }
+    }
+
+    /** 原片从当前位置播放，预览选段从宿主返回的起点播放到终点。 */
+    async function play(selection?: ClipRange) {
+        // 主动点击播放时才允许从片尾回到片头。
+        if (!video.value || !ready.value) return
+        pause()
+        issue.value = ''
+        if (selection) {
+            // 等待选段校验期间若有拖动或暂停，不再覆盖新的播放位置。
+            const request = generation
+            try {
+                const plan = await desktopApi.planClip(original.projectId, { ...selection })
+                if (request !== generation || !plan.segments[0]) return
+                range = plan.segments[0]
+                setPosition(range.startUs)
+            } catch (error) {
+                if (request === generation) issue.value = errorMessage(error)
+                return
+            }
+        } else if (video.value.ended || playheadUs.value >= original.durationUs) {
+            setPosition(0)
+        }
+        await resume()
     }
 
     /** 无法解码时保留原片定位和独立导出入口。 */
@@ -127,6 +178,8 @@ export function usePlayer(original: Original) {
         playheadUs,
         loaded,
         seek,
+        scrub,
+        finishScrub,
         play,
         pause,
         sync,

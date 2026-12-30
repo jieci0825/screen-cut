@@ -15,6 +15,8 @@ type Engine interface {
 	Sources(ctx context.Context) (Catalog, error)
 	// RequestAccess 只在用户主动授权时调用。
 	RequestAccess() bool
+	// PrepareAccess 在倒计时前申请本次需要的按键和麦克风权限。
+	PrepareAccess(ctx context.Context, showKeys, microphone bool) error
 	// Subscribe 订阅首帧、进度和中断通知，回调不负责停止写入。
 	Subscribe(notify func(update Update)) io.Closer
 	// Start 在原生端重新校验目标和选区并启动采集。
@@ -32,6 +34,8 @@ type Catalog struct {
 	Granted       bool
 	CanHideCursor bool
 	SupportsAudio bool
+	MaxEdge       int
+	MaxPixels     int
 	Displays      []Display
 	Windows       []Source
 }
@@ -62,15 +66,18 @@ type Region struct {
 }
 
 type Request struct {
-	SessionID   string
-	Mode        string
-	SourceID    string
-	Region      Region
-	Path        string
-	HideCursor  bool
-	ShowKeys    bool
-	SystemAudio bool
-	Microphone  bool
+	SessionID       string
+	Mode            string
+	SourceID        string
+	Region          Region
+	Path            string
+	HideCursor      bool
+	ShowKeys        bool
+	SystemAudio     bool
+	Microphone      bool
+	FrameRate       int
+	Resolution      string
+	DurationSeconds int
 }
 
 type Update struct {

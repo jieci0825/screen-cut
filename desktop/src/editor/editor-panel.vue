@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { Check, Download, FolderOpen, Pause, Play, Scissors, SquarePlay, Volume2, VolumeOff } from 'lucide-vue-next'
 
 import { desktopApi } from '../bridge'
-import { errorMessage, formatSize, formatTime } from '../format'
+import { errorMessage, formatRecordingInfo, formatTime } from '../format'
 import ClipTimeline from './clip-timeline.vue'
 import { useExport } from './use-export'
 import { usePlayer } from './use-player'
@@ -18,9 +18,21 @@ const emit = defineEmits<{
     back: []
 }>()
 
-const { url, issue: playerIssue, ready, playing, playheadUs, loaded, seek, play, pause, sync, fail } = usePlayer(
-    props.original,
-)
+const {
+    url,
+    issue: playerIssue,
+    ready,
+    playing,
+    playheadUs,
+    loaded,
+    seek,
+    scrub,
+    finishScrub,
+    play,
+    pause,
+    sync,
+    fail,
+} = usePlayer(props.original)
 const { job, issue: exportIssue, pending, running, save, cancel } = useExport(props.original.projectId)
 const fullRange: ClipRange = {
     startUs: 0,
@@ -85,7 +97,7 @@ function exportClip() {
             class="identity"
         >
             <strong class="truncate">{{ filename }}</strong>
-            <small>{{ original.width }} × {{ original.height }} · {{ formatSize(original.bytes) }}</small>
+            <small>{{ formatRecordingInfo(original) }}</small>
         </div>
         <button
             class="button"
@@ -104,10 +116,11 @@ function exportClip() {
             :muted="isMuted"
             preload="auto"
             playsinline
+            :style="{ '--video-ratio': original.width / original.height }"
             @loadedmetadata="loaded"
             @timeupdate="sync"
             @seeked="sync"
-            @ended="pause"
+            @ended="sync"
             @error="fail"
             @click="playing ? pause() : play()"
         ></video>
@@ -161,6 +174,8 @@ function exportClip() {
             :duration-us="original.durationUs"
             :playhead-us="playheadUs"
             @seek="seek"
+            @scrub="scrub"
+            @finish-scrub="finishScrub"
         />
     </section>
 
@@ -243,26 +258,28 @@ function exportClip() {
 .screen {
     flex: 1;
     min-height: 108px;
-    background: #101218;
-    color: #b7c2d5;
+    container-type: size;
     position: relative;
-    border-radius: var(--radius-large);
-    overflow: hidden;
     display: grid;
     place-items: center;
 }
 
 video {
-    width: 100%;
-    height: 100%;
-    position: absolute;
-    inset: 0;
+    /* 播放器只占原片画面的范围，窗口剩余空间沿用编辑器底色。 */
+    width: min(100cqw, 100cqh * var(--video-ratio));
+    aspect-ratio: var(--video-ratio);
     object-fit: contain;
+    border-radius: var(--radius-large);
+    box-shadow: 0 0 0 1px var(--border);
     cursor: pointer;
 }
 
 .screen span {
-    position: relative;
+    position: absolute;
+    padding: 6px 12px;
+    border-radius: var(--radius-base);
+    background: var(--surface);
+    color: var(--muted);
 }
 
 .controls {

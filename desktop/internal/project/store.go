@@ -24,6 +24,8 @@ type Original struct {
 	DurationUs int64  `json:"durationUs"`
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
+	FrameRate  int    `json:"frameRate"`
+	Resolution string `json:"resolution"`
 	HasAudio   bool   `json:"hasAudio"`
 	Bytes      int64  `json:"bytes"`
 	Modified   string `json:"modified"`
@@ -95,8 +97,8 @@ func (p *Pending) save() error {
 	return os.Rename(tmp, p.manifest)
 }
 
-// Commit 先以独占方式发布视频，再记录实际时长和身份。
-func (p *Pending) Commit(media Media) (*Original, error) {
+// Commit 先以独占方式发布视频，再记录实际尺寸和本次录制选择的档位。
+func (p *Pending) Commit(media Media, frameRate int, resolution string) (*Original, error) {
 	// 只提交包含有效视频轨的普通文件。
 	file, err := os.Open(p.Temp)
 	if err != nil {
@@ -124,6 +126,8 @@ func (p *Pending) Commit(media Media) (*Original, error) {
 		DurationUs: media.DurationUs,
 		Width:      media.Width,
 		Height:     media.Height,
+		FrameRate:  frameRate,
+		Resolution: resolution,
 		HasAudio:   media.HasAudio,
 		Bytes:      info.Size(),
 		Modified:   info.ModTime().UTC().Format(time.RFC3339Nano),

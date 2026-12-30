@@ -9,6 +9,8 @@ export interface Catalog {
   granted: boolean;
   canHideCursor: boolean;
   supportsAudio: boolean;
+  maxEdge: number;
+  maxPixels: number;
   displayId: string;
   displays: Source[];
   windows: Source[];
@@ -32,6 +34,8 @@ export interface Original {
   durationUs: number;
   width: number;
   height: number;
+  frameRate: number;
+  resolution: string;
   hasAudio: boolean;
   bytes: number;
   modified: string;
@@ -44,6 +48,7 @@ export interface OutputPlan {
 
 export interface PreferenceView {
   autoOpenEditor: boolean;
+  recording: Settings;
   directory: string;
 }
 
@@ -57,6 +62,13 @@ export interface Region {
   y: number;
   width: number;
   height: number;
+}
+
+export interface Settings {
+  durationSeconds: number;
+  countdownSeconds: number;
+  frameRate: number;
+  resolution: string;
 }
 
 export interface Snapshot {
@@ -95,12 +107,15 @@ export interface StartOptions {
   showKeys: boolean;
   systemAudio: boolean;
   microphone: boolean;
+  settings: Settings;
 }
 
 // ---- Services ----
 
 /** Desktop 只导出页面可执行的命令，原生模块和文件路径均由宿主持有。 */
 export const Desktop = {
+  /** CancelCountdown 取消当前面板的倒计时，已启动的会话不受影响。 */
+  cancelCountdown: bind<[], void>("Desktop.CancelCountdown", () => []),
   /** CancelExport 请求取消并等待 FFmpeg 退出。 */
   cancelExport: bind<[string], void>("Desktop.CancelExport", (jobID: string) => [jobID]),
   /** ExportClip 通过系统对话框选择目标目录，取消选择时不创建任务。 */
@@ -113,7 +128,7 @@ export const Desktop = {
   openEditor: bind<[], void>("Desktop.OpenEditor", () => []),
   /** PlanClip 使用当前原片长度校验播放器选区。 */
   planClip: bind<[string, Range], OutputPlan>("Desktop.PlanClip", (projectID: string, selection: Range) => [projectID, selection]),
-  /** Preferences 返回剪辑偏好和系统视频目录下的实际保存位置。 */
+  /** Preferences 返回已保存的偏好副本和原片目录。 */
   preferences: bind<[], PreferenceView>("Desktop.Preferences", () => []),
   /** PreviewURL 返回当前系统 WebView 识别的只读媒体地址。 */
   previewURL: bind<[string], string>("Desktop.PreviewURL", (projectID: string) => [projectID]),
@@ -127,9 +142,11 @@ export const Desktop = {
   selectDisplay: bind<[string], void>("Desktop.SelectDisplay", (id: string) => [id]),
   /** SetAutoOpenEditor 在写入成功后才更改本次进程的自动剪辑行为。 */
   setAutoOpenEditor: bind<[boolean], void>("Desktop.SetAutoOpenEditor", (enabled: boolean) => [enabled]),
+  /** SetRecordingDefaults 只从偏好设置保存下次打开面板时使用的录制参数。 */
+  setRecordingDefaults: bind<[Settings], void>("Desktop.SetRecordingDefaults", (settings: Settings) => [settings]),
   /** Sources 读取实际可用的显示器和窗口，不向页面暴露系统标识。 */
   sources: bind<[], Catalog>("Desktop.Sources", () => []),
-  /** Start 校验本次预选，在原生采集前移除面板。之后由宿主持有录制会话。 */
+  /** Start 固定本次选项，授权和倒计时完成后才创建录制会话。 */
   start: bind<[StartOptions], void>("Desktop.Start", (options: StartOptions) => [options]),
 } as const;
 
@@ -139,4 +156,5 @@ export const Desktop = {
 export const events = {
   recordingChanged: event<Snapshot>("recording:changed"),
   exportChanged: event<JobSnapshot>("export:changed"),
+  countdownChanged: event<number>("countdown:changed"),
 } as const;

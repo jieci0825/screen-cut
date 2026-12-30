@@ -129,6 +129,29 @@ func (m *Manager) run(ctx context.Context, original *project.Original, plan time
 	close(m.done)
 }
 
+// exportBitrate 根据原片实际尺寸、录制档位和导出帧率计算 H.264 目标平均码率。
+func exportBitrate(original *project.Original, frameRate int) int {
+	// 与 Windows 录制共用 30 FPS 基准，小选区按像素数降低上限。
+	pixels := original.Width * original.Height
+	bitrate1080p := min(8_000_000, pixels*7)
+	var bitrate int
+	switch original.Resolution {
+	case "720p":
+		bitrate = min(5_000_000, bitrate1080p)
+	case "1080p":
+		bitrate = bitrate1080p
+	default:
+		// 超清、原画和未记录档位的旧录屏都按每像素每帧 0.15 bit 计算，以高清档码率保底。
+		bitrate = max(bitrate1080p, pixels*9/2)
+	}
+
+	// 所有档位在 60 FPS 下增加一半码率，并保留小选区的导出下限。
+	if frameRate == 60 {
+		bitrate = bitrate * 3 / 2
+	}
+	return max(800_000, bitrate)
+}
+
 // encode 核对原片身份、运行编码器并复查音视频轨，视频时长误差至多一帧。
 func (m *Manager) encode(ctx context.Context, original *project.Original, plan timeline.OutputPlan, temp string) error {
 	// 编码期间持有原片引用，并在提交前再次确认路径指向的文件未变。
@@ -137,8 +160,13 @@ func (m *Manager) encode(ctx context.Context, original *project.Original, plan t
 		return err
 	}
 	defer file.Close()
-	bitrate := max(800_000, original.Width*original.Height*2)
-	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, bitrate, original.HasAudio, func(percent int) {
+	// 使用录制时的目标帧率，静止画面的平均帧率和后续偏好都不影响导出。
+	frameRate := original.FrameRate
+	if frameRate != 60 {
+		frameRate = 30
+	}
+	bitrate := exportBitrate(original, frameRate)
+	err = ffmpeg.Encode(ctx, m.Binary, original.Path, temp, plan, frameRate, bitrate, original.HasAudio, func(percent int) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if percent > m.view.Percent {
@@ -155,8 +183,9 @@ func (m *Manager) encode(ctx context.Context, original *project.Original, plan t
 	if err != nil {
 		return err
 	}
+	frameUs := (1_000_000 + int64(frameRate) - 1) / int64(frameRate)
 	if media.Width != original.Width || media.Height != original.Height || media.DurationUs <= 0 ||
-		media.DurationUs < plan.DurationUs-33_334 || media.DurationUs > plan.DurationUs+33_334 {
+		media.DurationUs < plan.DurationUs-frameUs || media.DurationUs > plan.DurationUs+frameUs {
 		return fmt.Errorf("导出视频尺寸或时长异常，预期 %d 微秒，实际 %d 微秒", plan.DurationUs, media.DurationUs)
 	}
 	if original.HasAudio && !media.HasAudio {

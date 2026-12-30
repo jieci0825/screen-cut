@@ -7,6 +7,7 @@ import {
     CircleCheck,
     CirclePause,
     CircleStop,
+    Clock3,
     FileOutput,
     Film,
     Folder,
@@ -28,14 +29,16 @@ import {
 } from 'lucide-vue-next'
 
 import { desktopApi } from './bridge'
-import { errorMessage, formatTime } from './format'
+import { errorMessage, formatRecordingInfo } from './format'
+import DurationSelect from './preferences/duration-select.vue'
 import FilenameRule from './preferences/filename-rule.vue'
 import InputPreview from './preferences/input-preview.vue'
 import SaveLocation from './preferences/save-location.vue'
 import SettingRow from './preferences/setting-row.vue'
 import ShortcutField from './preferences/shortcut-field.vue'
+import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPTIONS } from './recording-options'
 
-import type { PreferenceView, RecordingSnapshot } from './bridge'
+import type { PreferenceView, RecordingSettings, RecordingSnapshot } from './bridge'
 
 const props = defineProps<{
     view: RecordingSnapshot
@@ -91,14 +94,11 @@ const pending = ref(false)
 const issue = ref('')
 const afterRecording = ref(SAVE_ONLY)
 
-// 新增选项只在偏好设置窗口内预览，切换分类时保留本次调整。
+// 仍处于预览阶段的选项不写入录制偏好。
 const preview = reactive({
     playSound: true,
     mode: '全屏',
     rememberRegion: false,
-    countdown: '关闭',
-    quality: '均衡',
-    frameRate: '30 FPS',
     notify: true,
     groupByDate: false,
     askForExportLocation: true,
@@ -124,7 +124,7 @@ const originalInfo = computed(() => {
     // 只展示本次启动后最近保存的原片信息。
     const original = props.view.original
     if (!original) return '本次启动后还没有保存录屏。'
-    return `${original.width} × ${original.height} · ${formatTime(original.durationUs)}`
+    return formatRecordingInfo(original)
 })
 
 /** 从宿主读取真实偏好，设置窗口本身不请求录屏权限。 */
@@ -136,6 +136,26 @@ async function loadPreferences() {
         afterRecording.value = settings.value.autoOpenEditor ? OPEN_EDITOR : SAVE_ONLY
     } catch (error) {
         issue.value = errorMessage(error)
+    }
+}
+
+/** 按已保存的值合并本次修改，保存失败时让控件继续展示原值。 */
+async function saveRecording(change: Partial<RecordingSettings>) {
+    // 只提交录制默认值，其他偏好和正在进行的录制都不受影响。
+    if (!settings.value || pending.value) return
+    const next = {
+        ...settings.value.recording,
+        ...change,
+    }
+    issue.value = ''
+    pending.value = true
+    try {
+        await desktopApi.setRecordingDefaults(next)
+        settings.value.recording = next
+    } catch (error) {
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
     }
 }
 
@@ -222,7 +242,10 @@ onMounted(loadPreferences)
                 </div>
             </section>
 
-            <section v-show="active.id === 'recording'">
+            <section
+                v-show="active.id === 'recording'"
+                class="recording-settings"
+            >
                 <h2>开始录制</h2>
                 <div class="group">
                     <SettingRow
@@ -239,34 +262,52 @@ onMounted(loadPreferences)
                         hint="下次录制选区时，恢复上次的位置和尺寸。"
                     />
                     <SettingRow
-                        v-model="preview.countdown"
+                        :model-value="String(settings.recording.countdownSeconds)"
                         :icon="Timer"
                         label="录制倒计时"
                         hint="开始前预留准备时间。"
-                        :options="['关闭', '3 秒', '5 秒', '10 秒']"
+                        :options="COUNTDOWN_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveRecording({ countdownSeconds: Number($event) })"
                     />
+                    <SettingRow
+                        :icon="Clock3"
+                        label="定时录制"
+                        hint="录满指定时长后自动停止，暂停期间不计时。"
+                    >
+                        <DurationSelect
+                            :model-value="settings.recording.durationSeconds"
+                            :disabled="pending"
+                            @update:model-value="saveRecording({ durationSeconds: $event })"
+                        />
+                    </SettingRow>
                 </div>
 
                 <h2>视频</h2>
                 <div class="group">
                     <SettingRow
-                        v-model="preview.quality"
+                        :model-value="settings.recording.resolution"
                         :icon="Image"
                         label="录制画质"
-                        hint="画质越高，文件通常越大。"
-                        :options="['节省空间', '均衡', '高清']"
+                        :hint="RESOLUTION_HINTS[settings.recording.resolution]"
+                        :options="RESOLUTION_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveRecording({ resolution: String($event) })"
                     />
                     <SettingRow
-                        v-model="preview.frameRate"
+                        :model-value="String(settings.recording.frameRate)"
                         :icon="Gauge"
                         label="录制帧率"
                         hint="设置每秒录制的最大帧数。"
-                        :options="['30 FPS', '60 FPS']"
+                        :options="FRAME_RATE_OPTIONS"
+                        :disabled="pending"
                         segmented
+                        @update:model-value="saveRecording({ frameRate: Number($event) })"
                     />
                 </div>
+                <p class="help">每次录制前都可以临时调整倒计时、定时录制、画质和帧率。</p>
             </section>
 
             <section v-show="active.id === 'input'">
@@ -492,6 +533,10 @@ h1 {
 section {
     overflow-y: auto;
     padding: 0 26px 22px;
+}
+
+.recording-settings {
+    --setting-padding-block: 6px;
 }
 
 h2 {

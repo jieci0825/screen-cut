@@ -26,15 +26,16 @@ type Region struct {
 	Height int `json:"height"`
 }
 
-// StartOptions 在开始时固定来源、范围、鼠标、按键和声音选项。
+// StartOptions 固定本次录制的来源、范围、输入和视频设置。
 type StartOptions struct {
-	Mode        string `json:"mode"`
-	SourceID    string `json:"sourceId"`
-	Region      Region `json:"region"`
-	HideCursor  bool   `json:"hideCursor"`
-	ShowKeys    bool   `json:"showKeys"`
-	SystemAudio bool   `json:"systemAudio"`
-	Microphone  bool   `json:"microphone"`
+	Mode        string   `json:"mode"`
+	SourceID    string   `json:"sourceId"`
+	Region      Region   `json:"region"`
+	HideCursor  bool     `json:"hideCursor"`
+	ShowKeys    bool     `json:"showKeys"`
+	SystemAudio bool     `json:"systemAudio"`
+	Microphone  bool     `json:"microphone"`
+	Settings    Settings `json:"settings"`
 }
 
 type Stats struct {
@@ -76,6 +77,7 @@ type Snapshot struct {
 type session struct {
 	id      string
 	started time.Time
+	timer   *time.Timer
 	pause   chan bool
 	stop    chan struct{}
 	done    chan struct{}
@@ -181,6 +183,7 @@ func (c *Controller) Update(id string, stats Stats, interruption, warning string
 				c.view.State = Recording
 			}
 			c.applyStats(stats)
+			c.scheduleStop()
 		}
 		if interruption != "" {
 			c.view.Warning = interruption
@@ -204,6 +207,49 @@ func (c *Controller) applyStats(stats Stats) {
 	}
 }
 
+// scheduleStop 从首帧或恢复后的媒体进度开始计时，画面静止时也能按时停止。
+func (c *Controller) scheduleStop() {
+	// 原生进度也能发现已经到时的录制，包括暂停确认恰好越过终点的情况。
+	seconds := c.view.Options.Settings.DurationSeconds
+	if seconds == 0 {
+		return
+	}
+	remaining := time.Duration(seconds)*time.Second - time.Duration(c.view.ElapsedUs)*time.Microsecond
+	if remaining <= 0 {
+		c.requestStop()
+		return
+	}
+
+	// 已在计时时不跟随每次上报重置，防止回调延迟逐次累加。
+	s := c.current
+	if c.view.State != Recording || s.timer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(remaining, func() {
+		c.queue <- func() {
+			// 暂停前的回调可能晚于继续命令，必须同时匹配会话和计时器。
+			if c.current != s || s.timer != timer || c.view.State != Recording {
+				return
+			}
+			// 到点时托盘显示完整目标时长，封装后仍以视频轨的实际时长为准。
+			c.view.ElapsedUs = int64(seconds) * 1_000_000
+			c.requestStop()
+			c.publish()
+		}
+	})
+	s.timer = timer
+}
+
+// clearTimer 在会话队列里使已投递的定时回调失效。
+func (s *session) clearTimer() {
+	// 暂停和停止共用这一条取消路径。
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+}
+
 // SetPaused 只接受当前会话从录制到暂停或从暂停到录制的单次切换。
 func (c *Controller) SetPaused(id string, paused bool) {
 	// 菜单带上点击时的目标状态，重复点击不能撤销刚完成的操作。
@@ -213,6 +259,7 @@ func (c *Controller) SetPaused(id string, paused bool) {
 		}
 		switch {
 		case paused && c.view.State == Recording:
+			c.current.clearTimer()
 			c.view.State = Pausing
 		case !paused && c.view.State == Paused:
 			c.view.State = Resuming
@@ -234,6 +281,7 @@ func (view Snapshot) CanStop() bool {
 func (c *Controller) requestStop() {
 	// 启动过程尚未返回时，录制任务会在启动后立即收尾。
 	if c.view.CanStop() {
+		c.current.clearTimer()
 		c.view.State = Finishing
 		close(c.current.stop)
 	}
@@ -274,6 +322,7 @@ func (c *Controller) record(s *session, options StartOptions) {
 			err = pending.Abort(err)
 		}
 		c.queue <- func() {
+			s.clearTimer()
 			c.applyStats(stats)
 			c.view.State = Idle
 			if err != nil {
@@ -323,7 +372,7 @@ func (c *Controller) record(s *session, options StartOptions) {
 		return
 	}
 	code = "commit"
-	original, err = pending.Commit(media)
+	original, err = pending.Commit(media, options.Settings.FrameRate, options.Settings.Resolution)
 }
 
 // waitForStop 串行执行原生切换和停止命令，定期读取文件大小并检查首帧超时。
@@ -357,6 +406,7 @@ func (c *Controller) waitForStop(s *session, path string) {
 					if paused {
 						c.view.State = Paused
 					}
+					c.scheduleStop()
 				}
 				c.publish()
 			}

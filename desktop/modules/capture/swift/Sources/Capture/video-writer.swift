@@ -14,7 +14,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private let configuration: SCStreamConfiguration
     private let sessionID: String
     private let notify: @Sendable (Update) -> Void
-    private let interval = CMTime(value: 1, timescale: 30)
+    private let interval: CMTime
+    private let durationLimit: CMTime
     // 首帧确定零点，每次继续时将零点向后移动本次暂停的时长。
     private var origin: CMTime?
     private var pausedAt: CMTime?
@@ -29,7 +30,26 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
     private var keyTimer: DispatchSourceTimer?
 
-    /// 使用 HEVC 30 硬件预设，仅开启按键显示时准备合成缓冲区。
+    /// 根据实际输出像素和录制帧率计算 HEVC 目标平均码率。
+    private static func videoBitrate(_ request: Request, pixels: Int) -> Int {
+        // 先算 30 FPS 下的 1080p 档码率，小选区按像素数降低上限。
+        let bitrate1080p = min(5_800_000, pixels * 5)
+        let base: Int
+        switch request.resolution {
+        case "720p":
+            base = min(3_400_000, bitrate1080p)
+        case "1080p":
+            base = bitrate1080p
+        default:
+            // 超清和原画都按每像素每帧 0.10 bit 计算，以高清档码率保底。
+            base = max(bitrate1080p, pixels * 3)
+        }
+
+        // 所有档位在 60 FPS 下增加一半码率，并保留小选区的录制下限。
+        return max(350_000, request.frameRate == 60 ? base * 3 / 2 : base)
+    }
+
+    /// 按本次采集帧率配置 HEVC，仅开启按键显示时准备合成缓冲区。
     init(
         request: Request,
         filter: SCContentFilter,
@@ -41,6 +61,10 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         self.notify = notify
         self.filter = filter
         self.configuration = configuration
+        interval = configuration.minimumFrameInterval
+        durationLimit = request.durationSeconds > 0
+            ? CMTime(value: Int64(request.durationSeconds), timescale: 1)
+            : .positiveInfinity
         let width = configuration.width
         let height = configuration.height
         let settings: [String: Any] = [
@@ -51,8 +75,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
             ],
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(350_000, Int(Double(width * height) * 30 * 0.022)),
-                AVVideoExpectedSourceFrameRateKey: 30,
+                AVVideoAverageBitRateKey: Self.videoBitrate(request, pixels: width * height),
+                AVVideoExpectedSourceFrameRateKey: request.frameRate,
                 AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
                 AVVideoAllowFrameReorderingKey: false
             ],
@@ -66,7 +90,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         // 第一张实际提交的画面是媒体零点。
         writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: request.path), fileType: .mp4)
         guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
-            throw recordingError("设备无法使用当前 HEVC 编码尺寸，请缩小窗口。")
+            throw recordingError("设备无法使用当前 HEVC 编码参数，请降低画质或帧率。")
         }
         input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
@@ -152,7 +176,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 throw writer.error ?? recordingError("录制已中断。")
             }
             let now = CMClockGetTime(CMClockGetHostTimeClock())
-            let elapsed = (pausedAt ?? now) - origin
+            let elapsed = min(durationLimit, (pausedAt ?? now) - origin)
             if paused && pausedAt == nil {
                 pausedAt = now
                 keys?.update([], at: elapsed.seconds)
@@ -210,6 +234,9 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// 采集帧、静止补帧和尾帧共用同一份键帽状态。
     private func append(_ image: CVPixelBuffer, at pts: CMTime) -> Bool {
+        // 宿主的停止命令仍在路上时，采集帧和键帽补帧都不能越过定时终点。
+        guard pts < durationLimit else { return false }
+
         // 临时无法合成键帽时保留窗口画面，下一帧仍然可以重试。
         let output: CVPixelBuffer
         do {
@@ -241,6 +268,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         guard accepting, let audio, sample.isValid, sample.dataReadiness == .ready else { return }
         let time = hostTime(sample, clock: clock)
         if let end = pausedAt ?? stopTime, time >= end { return }
+        if let origin, time - origin >= durationLimit { return }
         do {
             try audio.mix(sample, at: time, source: source)
         } catch {
@@ -257,7 +285,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         if let audio, writer.status == .writing {
-            let through = CMClockGetTime(CMClockGetHostTimeClock()) - origin - CMTime(value: 1, timescale: 5)
+            let elapsed = min(durationLimit, CMClockGetTime(CMClockGetHostTimeClock()) - origin)
+            let through = elapsed - CMTime(value: 1, timescale: 5)
             if through - lastSubmitted > CMTime(value: 1, timescale: 2), let lastImage, input.isReadyForMoreMediaData {
                 guard append(lastImage, at: through) else { return }
             }
@@ -295,7 +324,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         let interruption = writer.status == .failed ? writer.error?.localizedDescription ?? "编码失败" : reason
         if !interruption.isEmpty { accepting = false }
         if let origin {
-            let elapsed = (pausedAt ?? stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) - origin
+            let elapsed = min(durationLimit, (pausedAt ?? stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) - origin)
             stats.elapsedUs = max(0, Int64(elapsed.seconds * 1_000_000))
         }
         notify(Update(sessionID: sessionID, stats: stats, interruption: interruption, warning: warning))
@@ -338,7 +367,8 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 if writer.status == .writing { writer.cancelWriting() }
                 throw writer.error ?? recordingError("未收到有效画面，请确认目标窗口未最小化。")
             }
-            let end = max(lastSubmitted + interval, stopTime - origin)
+            // 尾帧与 AAC 共同截止在本次媒体时长，提前手动停止时不补足定时目标。
+            let end = min(durationLimit, max(lastSubmitted + interval, stopTime - origin))
             if end - interval > lastSubmitted, input.isReadyForMoreMediaData {
                 guard append(lastImage, at: end - interval) else {
                     throw writer.error ?? recordingError("无法保存最后一帧。")

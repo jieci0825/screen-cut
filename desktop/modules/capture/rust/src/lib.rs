@@ -124,6 +124,8 @@ impl Engine for WindowsRecorder {
             granted: true,
             can_hide_cursor: GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false),
             supports_audio: false,
+            max_edge: media::MAX_EDGE,
+            max_pixels: media::MAX_PIXELS,
             displays,
             windows,
         })
@@ -133,6 +135,15 @@ impl Engine for WindowsRecorder {
     fn request_access(&self) -> bool {
         // 此入口无需 macOS 的授权流程。
         true
+    }
+
+    /// Windows 的按键显示无需预先弹出授权窗口。
+    fn prepare_access(&self, _ctx: &Context, _show_keys: bool, microphone: bool) -> Result<(), Error> {
+        // 当前写入器只支持视频，避免在倒计时结束后才发现声音不可用。
+        if microphone {
+            return Err(Error::other("当前平台暂不支持麦克风录制"));
+        }
+        Ok(())
     }
 
     /// 保存宿主的通知回调，订阅关闭时解除引用。

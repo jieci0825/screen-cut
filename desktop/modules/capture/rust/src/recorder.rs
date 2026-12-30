@@ -81,7 +81,7 @@ impl Recording {
     /// 固定本次录制的按键显示范围，画面队列最多容纳三帧。
     pub(super) fn start(target: Target, request: Request, notify: Notify) -> Result<Self, Error> {
         // 裁剪坐标相对于显示器，判断前台窗口是否在录制范围内则使用桌面坐标。
-        let region = (request.mode == "region").then_some(request.region);
+        let region = (request.mode == "region").then_some(request.region.clone());
         let (key_target, display_size) = match target {
             Target::Window(window, pid) => (KeyTarget::Window(window, pid), None),
             Target::Display(_, mut rect) => {
@@ -113,6 +113,8 @@ impl Recording {
         } else {
             CursorCaptureSettings::Default
         };
+        // 入队频率与写入器的帧时长采用同一档位，旧版系统也能在复制像素前限速。
+        let frame_ticks = media::TICKS_PER_SECOND / request.frame_rate;
         let settings = Settings::new(
             target,
             cursor,
@@ -121,14 +123,14 @@ impl Recording {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            (queue.clone(), progress.clone(), display_size, region),
+            (queue.clone(), progress.clone(), display_size, region, frame_ticks),
         );
         let control = Handler::start_free_threaded(settings).map_err(Error::other)?;
 
         // 首帧到达后才确定实际编码尺寸，写入失败立即通知 Go 请求收尾。
         let status = progress.clone();
         let writer = thread::spawn(move || {
-            let result = media::encode(&request.path, receiver, &status, key_target);
+            let result = media::encode(&request, receiver, &status, key_target);
             if let Err(message) = &result {
                 status.report(Stats::default(), message.clone());
             }
@@ -138,7 +140,7 @@ impl Recording {
             })
         });
         Ok(Self {
-            id: request.session_id,
+            id: progress.session_id.clone(),
             progress,
             control,
             queue,
@@ -177,12 +179,13 @@ struct Handler {
     queue: SyncSender<Message>,
     progress: Progress,
     next_frame: Option<i64>,
+    frame_ticks: i64,
     display_size: Option<(u32, u32)>,
     region: Option<Region>,
 }
 
 impl Handler {
-    /// 过滤超出 30 帧上限的画面，并在系统释放纹理前取得独立像素副本。
+    /// 过滤超出所选帧率的画面，并在系统释放纹理前取得独立像素副本。
     fn enqueue(&mut self, frame: &mut Frame) -> Result<(), String> {
         // SystemRelativeTime 的单位为 100 纳秒，留出一毫秒的帧时钟抖动余量。
         let timestamp = frame.timestamp().map_err(|e| e.to_string())?.Duration;
@@ -190,7 +193,7 @@ impl Handler {
         if timestamp + 10_000 < next {
             return Ok(());
         }
-        self.next_frame = Some(next.max(timestamp) + 10_000_000 / 30);
+        self.next_frame = Some(next.max(timestamp) + self.frame_ticks);
         let (width, height) = (frame.width(), frame.height());
         if width == 0 || height == 0 {
             return Ok(());
@@ -234,7 +237,7 @@ impl Handler {
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (SyncSender<Message>, Progress, Option<(u32, u32)>, Option<Region>);
+    type Flags = (SyncSender<Message>, Progress, Option<(u32, u32)>, Option<Region>, i64);
     type Error = String;
 
     /// 绑定本次会话独立的投递端。
@@ -244,6 +247,7 @@ impl GraphicsCaptureApiHandler for Handler {
             queue: ctx.flags.0,
             progress: ctx.flags.1,
             next_frame: None,
+            frame_ticks: ctx.flags.4,
             display_size: ctx.flags.2,
             region: ctx.flags.3,
         })

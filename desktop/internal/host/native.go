@@ -16,15 +16,18 @@ type engine struct {
 func (e engine) Start(sessionID, path string, options recording.StartOptions) error {
 	// 页面销毁只结束页面请求，后台录制由会话控制。
 	return e.native.Start(context.Background(), capture.Request{
-		SessionID:   sessionID,
-		Mode:        options.Mode,
-		SourceID:    options.SourceID,
-		Region:      capture.Region(options.Region),
-		Path:        path,
-		HideCursor:  options.HideCursor,
-		ShowKeys:    options.ShowKeys,
-		SystemAudio: options.SystemAudio,
-		Microphone:  options.Microphone,
+		SessionID:       sessionID,
+		Mode:            options.Mode,
+		SourceID:        options.SourceID,
+		Region:          capture.Region(options.Region),
+		Path:            path,
+		HideCursor:      options.HideCursor,
+		ShowKeys:        options.ShowKeys,
+		SystemAudio:     options.SystemAudio,
+		Microphone:      options.Microphone,
+		FrameRate:       options.Settings.FrameRate,
+		Resolution:      options.Settings.Resolution,
+		DurationSeconds: options.Settings.DurationSeconds,
 	})
 }
 

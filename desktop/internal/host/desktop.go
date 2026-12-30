@@ -30,16 +30,17 @@ type Desktop struct {
 	gate         sync.Mutex
 	closing      bool
 	settingsPath string
-	autoEdit     atomic.Bool
+	prefs        Preferences
 
 	// 窗口、菜单和当前预选只在主线程访问。
-	tray        *mygo.Tray
-	recorder    *mygo.Window
-	preferences *mygo.Window
-	editor      *mygo.Window
-	display     mygo.Display
-	catalog     capture.Catalog
-	lastView    recording.Snapshot
+	tray            *mygo.Tray
+	recorder        *mygo.Window
+	cancelCountdown func()
+	preferences     *mygo.Window
+	editor          *mygo.Window
+	display         mygo.Display
+	catalog         capture.Catalog
+	lastView        recording.Snapshot
 }
 
 // Initialize 在创建窗口前注册只读媒体协议并连接原生通知。
@@ -115,6 +116,9 @@ func (d *Desktop) protectQuit() {
 		}
 		d.closing = true
 		d.gate.Unlock()
+		if d.cancelCountdown != nil {
+			d.cancelCountdown()
+		}
 
 		// 共享菜单停止命令的收尾结果。保存失败时仍可查看错误并重试退出。
 		go func() {

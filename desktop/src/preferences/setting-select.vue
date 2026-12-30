@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed, ref, useId, useTemplateRef } from 'vue'
+import { computed, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import { Check, ChevronDown } from 'lucide-vue-next'
+
+import type { CSSProperties } from 'vue'
 
 const props = defineProps<{
     label: string
     options: string[] | Record<string, string>
     disabled?: boolean
+    compact?: boolean
 }>()
 const value = defineModel<string>({ required: true })
 
 const listId = useId()
 const trigger = useTemplateRef<HTMLButtonElement>('trigger')
+const menu = useTemplateRef<HTMLElement>('menu')
 const activeIndex = ref(-1)
-const opensUp = ref(false)
+const menuStyle = shallowRef<CSSProperties>()
 const isOpen = computed(() => activeIndex.value >= 0)
 const values = computed(() => (Array.isArray(props.options) ? props.options : Object.keys(props.options)))
 
@@ -28,8 +32,19 @@ function openMenu() {
     const button = trigger.value
     if (!button || props.disabled) return
     button.focus()
+
+    // 菜单挂到窗口根部，避开可拖动面板和偏好设置滚动区的裁剪。
     const bounds = button.getBoundingClientRect()
-    opensUp.value = bounds.top > window.innerHeight - bounds.bottom
+    const above = bounds.top > window.innerHeight - bounds.bottom
+    const space = above ? bounds.top : window.innerHeight - bounds.bottom
+    const width = Math.min(window.innerWidth - 16, props.compact ? 148 : bounds.width)
+    menuStyle.value = {
+        width: width + 'px',
+        left: Math.max(8, bounds.right - width) + 'px',
+        top: above ? undefined : bounds.bottom + 4 + 'px',
+        bottom: above ? window.innerHeight - bounds.top + 4 + 'px' : undefined,
+        maxHeight: space - 12 + 'px',
+    }
     activeIndex.value = Math.max(0, values.value.indexOf(value.value))
 }
 
@@ -51,6 +66,12 @@ function choose(index: number) {
 function navigate(event: KeyboardEvent) {
     // 收起时由按钮原有的回车和空格行为打开菜单。
     const key = event.key
+    if (isOpen.value && key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeMenu()
+        return
+    }
     if (isOpen.value && (key === 'Enter' || key === ' ')) {
         event.preventDefault()
         choose(activeIndex.value)
@@ -67,60 +88,91 @@ function navigate(event: KeyboardEvent) {
     if (key === 'Home') activeIndex.value = 0
     if (key === 'End') activeIndex.value = last
 }
+
+/** 只在触发按钮随页面移位时关闭菜单。 */
+function onScroll(event: Event) {
+    // 小屏幕上允许单独滚动菜单本身。
+    if (event.target !== menu.value) closeMenu()
+}
+
+watch(isOpen, (open, _, onCleanup) => {
+    if (!open) return
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', closeMenu)
+    onCleanup(() => {
+        window.removeEventListener('scroll', onScroll, true)
+        window.removeEventListener('resize', closeMenu)
+    })
+})
+watch(
+    activeIndex,
+    (index) => {
+        // 上下键、Home 和 End 移动高亮时，确保受限高度的菜单仍能看到选项。
+        if (index >= 0) menu.value?.children[index]?.scrollIntoView({ block: 'nearest' })
+    },
+    { flush: 'post' },
+)
 </script>
 
 <template>
-    <div class="choice">
+    <div
+        class="choice"
+        :class="{ compact }"
+    >
         <button
             ref="trigger"
             type="button"
             role="combobox"
             :aria-label="label"
-            :aria-controls="listId"
+            :aria-controls="isOpen ? listId : undefined"
             :aria-expanded="isOpen"
             :aria-activedescendant="isOpen ? listId + '-' + activeIndex : undefined"
             :disabled="disabled"
             @click="isOpen ? closeMenu() : openMenu()"
             @keydown="navigate"
-            @keydown.esc.prevent="closeMenu"
             @blur="closeMenu"
         >
-            <span class="truncate">{{ optionLabel(value) }}</span>
-            <ChevronDown aria-hidden="true" />
+            <slot />
+            <span class="value">
+                <span class="truncate">{{ optionLabel(value) }}</span>
+                <ChevronDown aria-hidden="true" />
+            </span>
         </button>
-        <div
-            v-show="isOpen"
-            :id="listId"
-            role="listbox"
-            :aria-label="label"
-            class="menu"
-            :class="{ above: opensUp }"
-            @mousedown.prevent
-        >
+        <Teleport to="body">
             <div
-                v-for="(item, index) in values"
-                :id="listId + '-' + index"
-                :key="item"
-                role="option"
-                :aria-selected="value === item"
-                class="option"
-                :class="{ active: activeIndex === index }"
-                @mouseenter="activeIndex = index"
-                @click="choose(index)"
+                v-if="isOpen"
+                :id="listId"
+                ref="menu"
+                role="listbox"
+                :aria-label="label"
+                class="menu"
+                :style="menuStyle"
+                @mousedown.prevent
             >
-                <span class="truncate">{{ optionLabel(item) }}</span>
-                <Check
-                    v-if="value === item"
-                    aria-hidden="true"
-                />
+                <div
+                    v-for="(item, index) in values"
+                    :id="listId + '-' + index"
+                    :key="item"
+                    role="option"
+                    :aria-selected="value === item"
+                    class="option"
+                    :class="{ active: activeIndex === index }"
+                    @mouseenter="activeIndex = index"
+                    @click="choose(index)"
+                >
+                    <span class="truncate">{{ optionLabel(item) }}</span>
+                    <Check
+                        v-if="value === item"
+                        aria-hidden="true"
+                    />
+                </div>
             </div>
-        </div>
+        </Teleport>
     </div>
 </template>
 
 <style scoped>
 .choice {
-    position: relative;
     min-width: 0;
     font-size: 13px;
     font-weight: 400;
@@ -144,12 +196,50 @@ button {
     font-weight: inherit;
 }
 
+.value {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px;
+    min-width: 0;
+    width: 100%;
+}
+
+.compact {
+    display: flex;
+}
+
+.compact button {
+    height: auto;
+    padding: 0 8px;
+    border: 0;
+    background: transparent;
+    justify-content: flex-start;
+    gap: 8px;
+    font-weight: 450;
+}
+
+.compact .value {
+    margin-left: auto;
+    width: 90px;
+    padding: 3px 6px 3px 8px;
+    border-radius: var(--radius-small);
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--fill);
+}
+
+.compact button[aria-expanded='true'] .value {
+    box-shadow: inset 0 0 0 1px var(--accent);
+    color: var(--accent);
+}
+
 svg {
     width: 15px;
     height: 15px;
 }
 
-button svg {
+.value svg {
     color: var(--muted);
     transition: transform 120ms;
 }
@@ -158,26 +248,21 @@ button[aria-expanded='true'] {
     border-color: var(--accent);
 }
 
-button[aria-expanded='true'] svg {
+button[aria-expanded='true'] .value svg {
     color: var(--accent);
     transform: rotate(180deg);
 }
 
 .menu {
-    position: absolute;
-    z-index: 1;
-    top: calc(100% + 4px);
-    inset-inline: 0;
+    position: fixed;
+    z-index: 10;
+    overflow-y: auto;
+    font-size: 13px;
     padding: 4px;
     border: 1px solid var(--border);
     border-radius: var(--radius-large);
     background: var(--surface);
     box-shadow: 0 6px 18px light-dark(rgb(23 36 58 / 14%), rgb(0 0 0 / 34%));
-}
-
-.menu.above {
-    top: auto;
-    bottom: calc(100% + 4px);
 }
 
 .option {

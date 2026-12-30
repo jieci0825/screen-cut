@@ -30,6 +30,8 @@ private extension Request {
 
 /// 只持有本次枚举的系统窗口和当前采集资源。
 @MainActor final class MacRecorder: Engine {
+    private let maxEdge = 4096
+    private let maxPixels = 4096 * 2304
     private var targets: [String: SCWindow] = [:]
     private var displays: [String: Display] = [:]
     private var notify: (@Sendable (Update) -> Void)?
@@ -41,7 +43,13 @@ private extension Request {
         guard CGPreflightScreenCaptureAccess() else {
             targets.removeAll()
             displays.removeAll()
-            return Catalog(granted: false, canHideCursor: true, supportsAudio: true)
+            return Catalog(
+                granted: false,
+                canHideCursor: true,
+                supportsAudio: true,
+                maxEdge: maxEdge,
+                maxPixels: maxPixels
+            )
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         try Task.checkCancellation()
@@ -96,6 +104,8 @@ private extension Request {
             granted: true,
             canHideCursor: true,
             supportsAudio: true,
+            maxEdge: maxEdge,
+            maxPixels: maxPixels,
             displays: screens,
             windows: windows
         )
@@ -105,6 +115,19 @@ private extension Request {
     func requestAccess() -> Bool {
         // 已授权时直接刷新窗口即可。
         CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+    }
+
+    /// 在开始倒数之前完成可选授权，不打开采集流或创建原片。
+    func prepareAccess(showKeys: Bool, microphone: Bool) async throws {
+        // 只申请用户本次主动启用的输入权限。
+        if showKeys && !CGPreflightListenEventAccess() && !CGRequestListenEventAccess() {
+            throw recordingError("请在「系统设置 → 隐私与安全性 → 输入监控」中允许本应用并重新打开，或关闭「显示按键」后重试。")
+        }
+        if microphone {
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                throw recordingError("请在「系统设置 → 隐私与安全性 → 麦克风」中允许录音，或关闭麦克风后重试。")
+            }
+        }
     }
 
     /// 将采集队列的单向通知交给 Go 会话循环。
@@ -118,20 +141,11 @@ private extension Request {
 
     /// 授权结束后重新核对目标，来源失效时绝不自动改录整屏。
     func start(request: Request) async throws {
-        // 申请可选权限前先确认屏幕录制可用。
+        // 倒计时期间权限和窗口都可能发生变化，启动前重新核对。
         guard active == nil, let notify, CGPreflightScreenCaptureAccess() else {
             throw recordingError("请检查屏幕录制权限并重新选择目标。")
         }
 
-        // 只为用户主动开启的功能请求权限，授权结束再复核窗口。
-        if request.showKeys && !CGPreflightListenEventAccess() && !CGRequestListenEventAccess() {
-            throw recordingError("请在「系统设置 → 隐私与安全性 → 输入监控」中允许本应用并重新打开，或关闭「显示按键」后重试。")
-        }
-        if request.microphone {
-            guard await AVCaptureDevice.requestAccess(for: .audio) else {
-                throw recordingError("请在「系统设置 → 隐私与安全性 → 麦克风」中允许录音，或关闭麦克风后重试。")
-            }
-        }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let audioDisplay: SCDisplay?
@@ -199,16 +213,39 @@ private extension Request {
             size = rect.size
         }
 
-        // 保留原生分辨率，超过编码上限时等比缩小。
+        // 先换算来源像素，再按长短边限幅，竖屏和非标准比例选区都保留完整范围。
         guard size.width >= 32, size.height >= 32 else { throw recordingError("录制目标太小。") }
-        let scale = min(
-            CGFloat(filter.pointPixelScale),
-            4096 / max(size.width, size.height),
-            sqrt((4096 * 2304) / (size.width * size.height))
-        )
-        config.width = Int(size.width * scale) / 2 * 2
-        config.height = Int(size.height * scale) / 2 * 2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        let width = size.width * CGFloat(filter.pointPixelScale)
+        let height = size.height * CGFloat(filter.pointPixelScale)
+        let long = max(width, height)
+        let short = min(width, height)
+        let scale: CGFloat
+        switch request.resolution {
+        case "720p":
+            scale = min(1, 1280 / long, 720 / short)
+        case "1080p":
+            scale = min(1, 1920 / long, 1080 / short)
+        case "1440p":
+            scale = min(1, 2560 / long, 1440 / short)
+        case "original":
+            scale = 1
+        default:
+            throw recordingError("请重新选择录制画质。")
+        }
+
+        // 不缩放时只补齐奇数边，按开录时的尺寸再次检查编码上限。
+        if scale == 1 {
+            config.width = Int(ceil(width / 2)) * 2
+            config.height = Int(ceil(height / 2)) * 2
+            guard max(config.width, config.height) <= maxEdge, config.width * config.height <= maxPixels else {
+                throw recordingError("当前范围无法使用原画，请改选超清或缩小录制范围。")
+            }
+        } else {
+            // 消除乘除的浮点误差，再向下对齐偶数边。
+            config.width = max(2, Int(width * scale + 1e-7) / 2 * 2)
+            config.height = max(2, Int(height * scale + 1e-7) / 2 * 2)
+        }
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(request.frameRate))
         config.queueDepth = 5
         // 叠加键帽时使用可直接绘制的 BGRA，关闭后保持原来的 NV12 直通编码。
         config.pixelFormat = request.showKeys ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -217,10 +254,12 @@ private extension Request {
         // 只改变采集流里的指针，桌面操作保持不变。
         config.showsCursor = !request.hideCursor
         if request.mode == "window" {
+            // 独立窗口优先取最高可用的源分辨率，再按所选输出尺寸缩放。
+            config.captureResolution = .best
             config.ignoreShadowsSingleWindow = true
             config.ignoreGlobalClipSingleWindow = true
-            config.scalesToFit = true
         }
+        config.scalesToFit = true
         config.preservesAspectRatio = true
         return config
     }

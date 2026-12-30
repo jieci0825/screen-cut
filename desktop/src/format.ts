@@ -1,3 +1,7 @@
+import { RESOLUTION_OPTIONS } from './recording-options'
+
+import type { Original } from './bridge'
+
 /** 将媒体微秒转换为播放器和偏好设置共用的时间文本。 */
 export function formatTime(us: number, precise = false) {
     // 分钟可超过 59，毫秒只用于需要对齐切点的编辑器。
@@ -12,6 +16,13 @@ export function formatTime(us: number, precise = false) {
 export function formatSize(bytes: number) {
     // 较短的录屏也要显示实际写入量。
     return bytes < 1_000_000 ? Math.round(bytes / 1000) + ' KB' : (bytes / 1_000_000).toFixed(2) + ' MB'
+}
+
+/** 剪辑窗口和上次录屏使用同一份原片信息。 */
+export function formatRecordingInfo(original: Original) {
+    // 只显示录制时选择的画质，未记录档位的旧原片保留时长和大小。
+    const quality = RESOLUTION_OPTIONS[original.resolution]
+    return [quality, formatTime(original.durationUs), formatSize(original.bytes)].filter(Boolean).join(' · ')
 }
 
 /** 保留宿主或系统提供的具体失败原因。 */

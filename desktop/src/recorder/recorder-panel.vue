@@ -5,11 +5,10 @@ import {
     Check,
     ChevronDown,
     Clock3,
-    Frame,
     Gauge,
     GripVertical,
+    Image,
     Monitor,
-    RectangleHorizontal,
     RefreshCw,
     Scan,
     ShieldCheck,
@@ -18,13 +17,22 @@ import {
 } from 'lucide-vue-next'
 import { currentWindow } from 'mygo-runtime'
 
-import { desktopApi } from '../bridge'
+import { desktopApi, events } from '../bridge'
 import { errorMessage, formatDimensions } from '../format'
+import DurationSelect from '../preferences/duration-select.vue'
+import SettingSelect from '../preferences/setting-select.vue'
+import {
+    COUNTDOWN_OPTIONS,
+    estimateOutput,
+    FRAME_RATE_OPTIONS,
+    RESOLUTION_HINTS,
+    RESOLUTION_OPTIONS,
+} from '../recording-options'
 import SelectionOverlay from './selection-overlay.vue'
 import { useCaptureOptions } from './use-capture-options'
 import WindowList from './window-list.vue'
 
-import type { Catalog, Region, Source } from '../bridge'
+import type { Catalog, RecordingSettings, Region, Source } from '../bridge'
 
 type Mode = (typeof MODES)[number]['id']
 type PanelPosition = {
@@ -67,24 +75,40 @@ const choosingWindow = ref(false)
 const dragging = ref(false)
 const loading = ref(false)
 const pending = ref(false)
+const defaults = shallowRef<RecordingSettings>()
+const settings = ref<RecordingSettings>()
+const countdown = ref(0)
+const cancelling = ref(false)
 const issue = ref('')
 const position = ref<PanelPosition>()
 let offset: Pick<Region, 'x' | 'y'> | undefined
+let unsubscribe: (() => void) | undefined
 
 const { options, switches } = useCaptureOptions(catalog)
 const screen = computed(() => catalog.value?.displays.find((item) => item.id === displayId.value))
 const selected = computed(() => catalog.value?.windows.find((item) => item.id === windowId.value))
 const target = computed(() => (mode.value === 'window' ? selected.value : screen.value))
-const size = computed(() => {
-    // 预选尺寸显示来源的实际像素范围，编码器会按设备上限等比适配。
+const output = computed(() => {
+    // 预估尺寸只用于开录前校验，画质选项始终显示中文档位。
     const source = target.value
     const bounds = mode.value === 'region' ? region.value : source
-    if (!source || !bounds) return '—'
-    return formatDimensions(bounds, source.scale)
+    if (!source || !bounds || !settings.value || !catalog.value) return
+    return estimateOutput(bounds, source.scale, settings.value.resolution, catalog.value)
+})
+const modified = computed(() => {
+    const saved = defaults.value
+    const current = settings.value
+    if (!saved || !current) return false
+    return (
+        current.durationSeconds !== saved.durationSeconds ||
+        current.countdownSeconds !== saved.countdownSeconds ||
+        current.frameRate !== saved.frameRate ||
+        current.resolution !== saved.resolution
+    )
 })
 const canStart = computed(() => {
     if (loading.value || pending.value || dragging.value || !catalog.value?.granted || !target.value) return false
-    return mode.value !== 'region' || !!region.value
+    return !!output.value && !output.value.exceedsLimit
 })
 
 /** 读取可用来源，刷新后必须重新选择窗口或区域。 */
@@ -94,6 +118,11 @@ async function refresh(requestAccess = false) {
     loading.value = true
     issue.value = ''
     try {
+        // 每扇面板独立复制一次。刷新来源、切换模式和重新授权都不覆盖临时修改。
+        if (!settings.value) {
+            defaults.value = (await desktopApi.preferences()).recording
+            settings.value = { ...defaults.value }
+        }
         if (requestAccess) await desktopApi.requestAccess()
         const next = await desktopApi.sources()
         catalog.value = next
@@ -155,7 +184,7 @@ async function selectWindow(item: Source) {
 /** 交给宿主启动采集，面板关闭不会中止已提交的会话。 */
 async function startRecording() {
     // 点击开始时再提交未被平台限制的选项，禁止无效选区回退为全屏。
-    if (!canStart.value || !target.value) return
+    if (!canStart.value || !target.value || !settings.value) return
     pending.value = true
     issue.value = ''
     try {
@@ -163,11 +192,29 @@ async function startRecording() {
             mode: mode.value,
             sourceId: target.value.id,
             region: mode.value === 'region' && region.value ? region.value : EMPTY_REGION,
+            settings: { ...settings.value },
             ...options.value,
         })
     } catch (error) {
         issue.value = errorMessage(error)
+    } finally {
+        // 取消倒计时或启动前校验失败时，继续使用原来的选择。
+        countdown.value = 0
+        cancelling.value = false
         pending.value = false
+    }
+}
+
+/** 让宿主撤销待启动请求，等待原来的开始调用结束后恢复面板。 */
+async function cancelCountdown() {
+    // 快速重复点击和按 Esc 只提交一次取消。
+    if (cancelling.value) return
+    cancelling.value = true
+    try {
+        await desktopApi.cancelCountdown()
+    } catch (error) {
+        cancelling.value = false
+        issue.value = errorMessage(error)
     }
 }
 
@@ -197,36 +244,62 @@ function movePanel(event: PointerEvent) {
 
 /** 更换屏幕时恢复面板默认位置。 */
 function resetPosition() {
-    // 上一显示器的面板位置可能超出当前桌面。
+    // 倒计时引起的临时缩放保留拖动位置，更换显示器才需要重新居中。
+    if (pending.value) return
     offset = undefined
     position.value = undefined
 }
 
-/** Esc 只取消预选，不向录制会话发送停止命令。 */
+/** Esc 优先取消倒计时，普通预选时关闭面板。 */
 function cancel(event: KeyboardEvent) {
     // 避免系统面板和页面同时响应一次 Esc。
-    if (event.key !== 'Escape') return
+    if (event.key !== 'Escape' || event.defaultPrevented || event.repeat) return
     event.preventDefault()
-    void currentWindow.close()
+    if (countdown.value) void cancelCountdown()
+    else void currentWindow.close()
 }
 
 watch(windowId, (value) => {
     if (value) choosingWindow.value = false
 })
 onMounted(() => {
+    unsubscribe = events.countdownChanged.on((seconds) => {
+        if (pending.value) countdown.value = seconds
+    })
     window.addEventListener('keydown', cancel)
     window.addEventListener('resize', resetPosition)
     void refresh()
 })
 onUnmounted(() => {
+    unsubscribe?.()
     window.removeEventListener('keydown', cancel)
     window.removeEventListener('resize', resetPosition)
 })
 </script>
 
 <template>
+    <div
+        v-if="countdown"
+        class="countdown"
+    >
+        <span>即将开始录制</span>
+        <strong
+            aria-live="polite"
+            aria-atomic="true"
+        >
+            {{ countdown }}
+        </strong>
+        <button
+            :disabled="cancelling"
+            title="取消倒计时 (Esc)"
+            @click="cancelCountdown"
+        >
+            取消
+            <kbd>Esc</kbd>
+        </button>
+    </div>
     <SelectionOverlay
-        v-if="catalog?.granted && screen && !loading"
+        v-else-if="catalog?.granted && screen && !loading"
         :key="mode + displayId"
         v-model:region="region"
         v-model:window-id="windowId"
@@ -241,6 +314,7 @@ onUnmounted(() => {
     ></div>
 
     <section
+        v-if="!countdown"
         ref="panel"
         aria-label="录制设置"
         class="panel"
@@ -343,7 +417,7 @@ onUnmounted(() => {
             正在读取显示器和窗口…
         </div>
         <div
-            v-else-if="!catalog || !catalog.granted || !screen"
+            v-else-if="!catalog || !catalog.granted || !screen || !settings"
             class="empty message"
         >
             <ShieldCheck />
@@ -369,11 +443,11 @@ onUnmounted(() => {
         </div>
         <template v-else>
             <p
-                v-if="issue"
+                v-if="issue || output?.exceedsLimit"
                 role="alert"
                 class="notice"
             >
-                {{ issue }}
+                {{ issue || '当前范围无法使用原画，请改选超清或缩小录制范围。' }}
             </p>
             <WindowList
                 v-if="choosingWindow"
@@ -403,45 +477,49 @@ onUnmounted(() => {
                     </button>
                 </div>
                 <div class="details">
-                    <div title="录制范围的像素尺寸">
-                        <Frame />
-                        尺寸
-                        <strong>{{ size }}</strong>
-                    </div>
-                    <div
-                        aria-disabled="true"
-                        title="当前录制帧率上限为 30 FPS，暂不支持调整"
+                    <SettingSelect
+                        v-model="settings.resolution"
+                        label="录制画质"
+                        :title="RESOLUTION_HINTS[settings.resolution]"
+                        :options="RESOLUTION_OPTIONS"
+                        :disabled="pending"
+                        compact
+                    >
+                        <Image />
+                        画质
+                    </SettingSelect>
+                    <SettingSelect
+                        :model-value="String(settings.frameRate)"
+                        label="录制帧率"
+                        title="录制帧率上限，静止画面实际帧率可能更低"
+                        :options="FRAME_RATE_OPTIONS"
+                        :disabled="pending"
+                        compact
+                        @update:model-value="settings.frameRate = Number($event)"
                     >
                         <Gauge />
                         帧率
-                        <span>30 FPS</span>
-                    </div>
-                    <div
-                        aria-disabled="true"
-                        title="按来源和编码上限自动适配，暂不支持调整"
-                    >
-                        <RectangleHorizontal />
-                        分辨率
-                        <span>自动</span>
-                    </div>
-                    <div
-                        aria-disabled="true"
-                        title="暂不支持定时录制"
-                        class="unavailable"
+                    </SettingSelect>
+                    <DurationSelect
+                        v-model="settings.durationSeconds"
+                        :disabled="pending"
+                        compact
                     >
                         <Clock3 />
                         定时录制
-                        <span>暂未开放</span>
-                    </div>
-                    <div
-                        aria-disabled="true"
-                        title="暂不支持倒计时"
-                        class="unavailable"
+                    </DurationSelect>
+                    <SettingSelect
+                        :model-value="String(settings.countdownSeconds)"
+                        label="录制倒计时"
+                        title="开始前预留准备时间"
+                        :options="COUNTDOWN_OPTIONS"
+                        :disabled="pending"
+                        compact
+                        @update:model-value="settings.countdownSeconds = Number($event)"
                     >
                         <Timer />
                         倒计时
-                        <span>暂未开放</span>
-                    </div>
+                    </SettingSelect>
                 </div>
                 <div class="action">
                     <button
@@ -452,6 +530,7 @@ onUnmounted(() => {
                         <span class="record-dot"></span>
                         {{ pending ? '正在启动' : '开始录制' }}
                     </button>
+                    <small v-if="modified">仅对本次录制生效</small>
                 </div>
             </div>
         </template>
@@ -459,6 +538,45 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.countdown {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: min(156px, 100vw);
+    height: min(148px, 100vh);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 10px;
+    color: var(--muted);
+    background: rgb(28 31 38 / 95%);
+    border: 1px solid rgb(255 255 255 / 24%);
+    border-radius: var(--radius-large);
+    font-size: 13px;
+}
+
+.countdown strong {
+    color: var(--text);
+    font-size: 58px;
+    line-height: 1.12;
+    font-weight: 600;
+}
+
+.countdown button {
+    padding: 5px 11px;
+    color: var(--text);
+    background: var(--fill);
+    font-weight: 450;
+}
+
+.countdown kbd {
+    color: var(--muted);
+    font: inherit;
+    font-size: 11px;
+}
+
 .backdrop {
     position: fixed;
     inset: 0;
@@ -472,7 +590,7 @@ onUnmounted(() => {
     left: 50%;
     bottom: var(--panel-bottom);
     transform: translateX(-50%);
-    width: min(540px, calc(100vw - 16px));
+    width: min(564px, calc(100vw - 16px));
     max-height: calc(100vh - var(--panel-bottom) - 16px);
     overflow: auto;
     font-size: 13px;
@@ -499,7 +617,6 @@ onUnmounted(() => {
 .modes,
 .source,
 .switches button,
-.details > div,
 .check,
 .grip {
     display: flex;
@@ -613,7 +730,7 @@ onUnmounted(() => {
 
 .controls {
     display: grid;
-    grid-template-columns: 1fr 1.1fr 94px;
+    grid-template-columns: 1fr 1.1fr 108px;
     padding: 12px 0;
     min-height: var(--panel-content-height);
 }
@@ -626,8 +743,7 @@ onUnmounted(() => {
     border-right: 1px solid var(--border);
 }
 
-.switches button,
-.details > div {
+.switches button {
     justify-content: start;
     padding-inline: 8px;
     gap: 8px;
@@ -662,28 +778,20 @@ onUnmounted(() => {
     height: 16px;
 }
 
-.details span,
-.details strong {
-    margin-left: auto;
-    font-size: 12px;
-    font-weight: 500;
-}
-
-.details span {
-    min-width: 62px;
-    text-align: center;
-    padding: 2px 6px;
-    background: var(--fill);
-    border-radius: var(--radius-small);
-}
-
-.unavailable {
-    opacity: 0.55;
+.details {
+    grid-auto-rows: 1fr;
 }
 
 .action {
-    display: grid;
-    place-items: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+}
+
+.action small {
+    color: var(--accent);
+    font-size: 11px;
 }
 
 .action button {
@@ -705,7 +813,7 @@ onUnmounted(() => {
     background: radial-gradient(circle, #ff3547 56%, #fff 59%);
 }
 
-@media (max-width: 495px) {
+@media (max-width: 540px) {
     .controls {
         grid-template-columns: 1fr;
         padding: 8px;

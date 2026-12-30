@@ -16,6 +16,8 @@ const selection = defineModel<ClipRange>({
 })
 const emit = defineEmits<{
     seek: [us: number]
+    scrub: [us?: number]
+    finishScrub: []
 }>()
 
 const style = computed(() => ({
@@ -33,7 +35,7 @@ function nudge(event: KeyboardEvent, edge?: keyof ClipRange) {
     const step = event.shiftKey ? 1_000_000 : 1_000
     const next = position + (event.key === 'ArrowLeft' ? -step : step)
     if (edge) setEdge(edge, next)
-    else emit('seek', Math.min(props.durationUs, Math.max(0, next)))
+    else emit('scrub', Math.min(props.durationUs, Math.max(0, next)))
 }
 
 /** 在界面保留合法选区，拖动时立即显示对应原片画面。 */
@@ -57,7 +59,7 @@ function handleInput(event: Event, edge?: keyof ClipRange) {
         setEdge(edge, input.valueAsNumber)
         input.value = String(selection.value[edge])
     } else {
-        emit('seek', input.valueAsNumber)
+        emit('scrub', input.valueAsNumber)
     }
 }
 
@@ -87,8 +89,15 @@ function reset() {
                 step="1"
                 :value="playheadUs"
                 class="seek"
+                @pointerdown.left="emit('scrub')"
                 @input="handleInput($event)"
+                @change="emit('finishScrub')"
+                @pointerup="emit('finishScrub')"
+                @pointercancel="emit('finishScrub')"
+                @lostpointercapture="emit('finishScrub')"
                 @keydown="nudge($event)"
+                @keyup.left.right="emit('finishScrub')"
+                @blur="emit('finishScrub')"
             />
             <div
                 v-if="isTrimming"

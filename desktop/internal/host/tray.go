@@ -110,6 +110,15 @@ func (d *Desktop) menu(view recording.Snapshot) *mygo.Menu {
 	))
 }
 
+// trayTime 在超过一小时后才显示小时位，定时目标与已录时长格式一致。
+func trayTime(seconds int64) string {
+	// 常规短录屏节省菜单栏宽度。
+	if seconds < 3600 {
+		return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+}
+
 // updateTray 只在主线程更新菜单，独立于任何 WebView 的生命周期。
 func (d *Desktop) updateTray(view recording.Snapshot) {
 	// 异步进度可能迟到。菜单仅在状态切换时重建，计时取写入器时钟。
@@ -128,10 +137,7 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 		}
 		seconds := view.ElapsedUs / 1_000_000
 		if changed || seconds != previous.ElapsedUs/1_000_000 {
-			elapsed := fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
-			if seconds >= 3600 {
-				elapsed = fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
-			}
+			elapsed := trayTime(seconds)
 			// 暂停时在菜单栏直接标明状态，托盘提示也显示冻结的时长。
 			title, status := elapsed, "正在录制"
 			switch view.State {
@@ -142,6 +148,9 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 				status = "正在停止"
 			}
 			d.tray.SetTitle(" " + title)
+			if limit := view.Options.Settings.DurationSeconds; limit > 0 {
+				elapsed = "已录 " + elapsed + " / 目标 " + trayTime(int64(limit))
+			}
 			d.tray.SetToolTip(status + " · " + elapsed + " · " + view.Source)
 			d.tray.SetAccessibilityLabel(mygo.App.Name() + " · " + status + " · " + elapsed)
 		}
@@ -162,13 +171,14 @@ func (d *Desktop) updateTray(view recording.Snapshot) {
 	}
 	d.gate.Lock()
 	closing := d.closing
+	autoEdit := d.prefs.AutoOpenEditor
 	d.gate.Unlock()
 	if closing {
 		return
 	}
 
 	// 只有成功保存的本次原片才能触发自动剪辑，静默模式也保留异常提示。
-	if d.autoEdit.Load() {
+	if autoEdit {
 		d.showEditor()
 	} else if view.Warning != "" {
 		go showIssue("原片已保存", view.Warning)

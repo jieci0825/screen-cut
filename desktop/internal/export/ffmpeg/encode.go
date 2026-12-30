@@ -15,17 +15,15 @@ import (
 	"screen-cut/internal/timeline"
 )
 
-const frameRate = 30
-
 // Encode 从片头解码以包含覆盖选区起点的静止帧，按目标帧率重建显示区间。
-func Encode(ctx context.Context, binary, input, output string, plan timeline.OutputPlan, bitrate int, hasAudio bool, progress func(int)) error {
+func Encode(ctx context.Context, binary, input, output string, plan timeline.OutputPlan, frameRate, bitrate int, hasAudio bool, progress func(int)) error {
 	// 当前只导出一段，拒绝静默忽略其他片段。
 	if len(plan.Segments) != 1 || plan.DurationUs <= 0 {
 		return errors.New("需要一个有效的连续片段")
 	}
 	// 先把选区起点平移到零，fps 会保留覆盖零点的最后一帧。
 	start := plan.Segments[0].StartUs
-	frames := max(int64(1), (plan.DurationUs*frameRate+500_000)/1_000_000)
+	frames := max(int64(1), (plan.DurationUs*int64(frameRate)+500_000)/1_000_000)
 	filter := fmt.Sprintf(
 		"settb=AVTB,setpts=PTS-STARTPTS-%d,fps=%d:start_time=0:round=up,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame=%d,setpts=PTS-STARTPTS",
 		start, frameRate, frames,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/egoist/mygo"
 
@@ -12,11 +13,15 @@ import (
 	"screen-cut/modules/capture"
 )
 
+var countdownChanged = mygo.NewEvent[int]("countdown:changed")
+
 // Catalog 的所有来源都用临时 ID，显示器的系统句柄不进入页面。
 type Catalog struct {
 	Granted       bool             `json:"granted"`
 	CanHideCursor bool             `json:"canHideCursor"`
 	SupportsAudio bool             `json:"supportsAudio"`
+	MaxEdge       int              `json:"maxEdge"`
+	MaxPixels     int              `json:"maxPixels"`
 	DisplayID     string           `json:"displayId"`
 	Displays      []capture.Source `json:"displays"`
 	Windows       []capture.Source `json:"windows"`
@@ -33,7 +38,9 @@ func (d *Desktop) showRecorder() {
 		return
 	}
 	if d.recorder != nil {
-		d.recorder.Show()
+		if d.cancelCountdown == nil || d.recorder.IsVisible() {
+			d.recorder.Show()
+		}
 		return
 	}
 
@@ -72,6 +79,11 @@ func (d *Desktop) showRecorder() {
 	})
 
 	panel.OnClose(func(event *mygo.CloseEvent) {
+		// 打开偏好设置、关闭预选或断开显示器都会取消尚未开始的录制。
+		if d.cancelCountdown != nil {
+			d.cancelCountdown()
+			d.cancelCountdown = nil
+		}
 		// 退出应用和开始录制都不需要恢复旧窗口。
 		if restoreEditor && d.editor != nil && !event.Quitting {
 			d.editor.Show()
@@ -127,6 +139,8 @@ func (d *Desktop) Sources(ctx context.Context) (Catalog, error) {
 		Granted:       native.Granted,
 		CanHideCursor: native.CanHideCursor,
 		SupportsAudio: native.SupportsAudio,
+		MaxEdge:       native.MaxEdge,
+		MaxPixels:     native.MaxPixels,
 		Windows:       native.Windows,
 	}
 
@@ -197,41 +211,135 @@ func (d *Desktop) RequestAccess(ctx context.Context) error {
 	return nil
 }
 
-// Start 校验本次预选，在原生采集前移除面板。之后由宿主持有录制会话。
+// Start 固定本次选项，授权和倒计时完成后才创建录制会话。
 func (d *Desktop) Start(ctx context.Context, options recording.StartOptions) error {
-	// 按窗口顺序执行，关闭或取消预选后不再受理旧页面的开始请求。
+	// 同一预选窗口只允许一个开始请求，参数错误时保留用户已选的目标。
+	if options.Settings != options.Settings.Normalized() {
+		return errors.New("录制参数无效，请检查时长、帧率和画质")
+	}
+	panel := mygo.CallerWindow(ctx)
+	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var err error
 	mygo.RunOnMain(func() {
-		if d.recorder == nil || d.recorder != mygo.CallerWindow(ctx) || ctx.Err() != nil {
+		if panel == nil || d.recorder != panel || ctx.Err() != nil {
 			err = errors.New("预选面板已关闭")
 			return
 		}
-		name, issue := d.sourceName(options)
-		if issue != nil {
-			err = issue
+		if d.cancelCountdown != nil {
+			err = errors.New("正在准备录制")
 			return
 		}
+		if _, err = d.sourceName(options); err != nil {
+			return
+		}
+		d.cancelCountdown = cancel
+		panel.Hide()
+	})
+	if err != nil {
+		return err
+	}
 
-		// 退出和成品提交与启动互斥。校验失败保留面板，便于直接修正选项。
-		d.gate.Lock()
-		defer d.gate.Unlock()
-		if d.closing || d.exports.Snapshot().State == "running" {
-			err = errors.New("请等待当前任务结束")
-			return
-		}
-		d.recorder.Hide()
-		if _, err = d.sessions.Start(options, name); err != nil {
-			d.recorder.Show()
-			return
-		}
+	// 授权弹窗和等待都在预选阶段完成，期间不占用主线程或应用锁。
+	if options.ShowKeys || options.Microphone {
+		err = d.native.PrepareAccess(waiting, options.ShowKeys, options.Microphone)
+	}
+	if err == nil && options.Settings.CountdownSeconds > 0 && waiting.Err() == nil {
+		err = d.countdown(waiting, panel, options.Settings.CountdownSeconds)
+	}
 
-		// 关闭旧播放器，防止它的声音混入新录制。
-		if d.editor != nil {
-			d.editor.Close()
+	// 取消和到零在同一条主线程上决定先后，关窗后不操作新打开的面板。
+	mygo.RunOnMain(func() {
+		if d.recorder != panel || d.cancelCountdown == nil {
+			return
 		}
-		d.recorder.Close()
+		d.cancelCountdown = nil
+		if waiting.Err() == nil && err == nil {
+			err = d.beginRecording(options)
+			if err == nil {
+				return
+			}
+		}
+		// 取消时先收起小浮层，再恢复整屏交互范围。
+		panel.Hide()
+		positionPanel(panel, d.display.Bounds)
+		panel.Show()
 	})
 	return err
+}
+
+// countdown 只在目标屏幕中间保留小浮层，让用户可以操作其他窗口。
+func (d *Desktop) countdown(ctx context.Context, panel *mygo.Window, seconds int) error {
+	// 复用预选页面，取消时不需要重新枚举来源或恢复临时参数。
+	if err := countdownChanged.Emit(panel, seconds); err != nil {
+		return err
+	}
+	mygo.RunOnMain(func() {
+		if ctx.Err() != nil || d.recorder != panel {
+			return
+		}
+		bounds := d.display.Bounds
+		const width, height = 164, 156
+		positionPanel(panel, mygo.Rectangle{
+			X:      bounds.X + (bounds.Width-width)/2,
+			Y:      bounds.Y + (bounds.Height-height)/2,
+			Width:  width,
+			Height: height,
+		})
+		panel.Show()
+	})
+
+	// 每个数字只发送给当前面板，页面关闭或取消时立即结束等待。
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for remaining := seconds - 1; remaining >= 0; remaining-- {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		if remaining > 0 {
+			if err := countdownChanged.Emit(panel, remaining); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// CancelCountdown 取消当前面板的倒计时，已启动的会话不受影响。
+func (d *Desktop) CancelCountdown(ctx context.Context) {
+	// 迟到的取消命令不能作用于另一扇窗口。
+	mygo.RunOnMain(func() {
+		if d.recorder == mygo.CallerWindow(ctx) && d.cancelCountdown != nil {
+			d.cancelCountdown()
+		}
+	})
+}
+
+// beginRecording 在主线程复核预选，移除浮层后由后台会话接管。
+func (d *Desktop) beginRecording(options recording.StartOptions) error {
+	// 倒计时期间屏幕和导出状态都可能改变。
+	name, err := d.sourceName(options)
+	if err != nil {
+		return err
+	}
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	if d.closing || d.exports.Snapshot().State == "running" {
+		return errors.New("请等待当前任务结束")
+	}
+	d.recorder.Hide()
+	if _, err = d.sessions.Start(options, name); err != nil {
+		return err
+	}
+
+	// 关闭旧播放器，防止它的声音混入新录制。
+	if d.editor != nil {
+		d.editor.Close()
+	}
+	d.recorder.Close()
+	return nil
 }
 
 // sourceName 核对来源与模式，不以全屏代替无效选区或已经关闭的窗口。

@@ -7,6 +7,7 @@ export type {
     PreferenceView,
     Range as ClipRange,
     Region,
+    Settings as RecordingSettings,
     Snapshot as RecordingSnapshot,
     Source,
 } from './mygo'
