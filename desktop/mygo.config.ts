@@ -15,6 +15,8 @@ export default defineConfig({
         signingIdentity: '-',
         infoPlist: {
             LSUIElement: true,
+            CFBundleDevelopmentRegion: 'zh-Hans',
+            CFBundleLocalizations: ['zh-Hans'],
         },
     },
 })
