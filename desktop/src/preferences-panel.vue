@@ -25,6 +25,7 @@ import {
     Volume2,
 } from 'lucide-vue-next'
 
+import { version as appVersion } from '../package.json'
 import { desktopApi } from './bridge'
 import { errorMessage } from './format'
 import DurationSelect from './preferences/duration-select.vue'
@@ -303,6 +304,7 @@ onMounted(loadPreferences)
                     {{ section.title }}
                 </button>
             </nav>
+            <p class="version">v{{ appVersion }}</p>
         </aside>
 
         <div class="content">
@@ -624,6 +626,15 @@ nav button[aria-current] {
 
 nav button[aria-current] svg {
     color: inherit;
+}
+
+.version {
+    margin-top: auto;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted);
 }
 
 h1 {
