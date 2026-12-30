@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+import pkg from './package.json' with { type: 'json' }
+
 // 发布机从仓库外读取密钥，其他开发者没有私钥也能在本地构建应用。
 const updateKeyPath = join(homedir(), '.config', 'screen-cut', 'updates', 'mygo-update.key')
 const macUpdates = {
@@ -17,7 +19,7 @@ const macUpdates = {
 export default defineConfig({
     name: 'Screen Cut',
     identifier: 'app.screencut.desktop',
-    version: '0.1.0',
+    version: pkg.version,
     devUrl: 'http://localhost:5173',
     devCommand: 'bun run dev:web',
     buildCommand: 'bun run build:web',
