@@ -29,7 +29,8 @@ export default defineConfig({
     updates: process.platform === 'darwin' ? macUpdates : undefined,
     macos: {
         minimumSystemVersion: '14.4',
-        signingIdentity: '-',
+        // 正式发布在打包前签好应用，日常构建沿用 MyGo 默认的临时签名。
+        signCommand: process.env.SCREEN_CUT_RELEASE === '1' ? 'bun scripts/release-signing.ts %1' : undefined,
         infoPlist: {
             LSUIElement: true,
             CFBundleDevelopmentRegion: 'zh-Hans',

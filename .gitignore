@@ -27,6 +27,8 @@ package-lock.json
 .pnpm-store
 .DS_Store
 mygo-update*.key
+*.p12
+*.pfx
 *.suo
 *.ntvs*
 *.njsproj

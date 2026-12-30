@@ -6,6 +6,7 @@ import config from '../mygo.config'
 import pkg from '../package.json' with { type: 'json' }
 import { fileDigest, OUTPUT, preparePublication, publish, REPOSITORY } from './release-github'
 import { isNewVersion, readReleaseNotes } from './release-notes'
+import { checkSigningIdentity, verifyReleaseSignatures } from './release-signing'
 
 const CHANGELOG = 'CHANGELOG.md'
 const PACKAGE = 'package.json'
@@ -99,7 +100,7 @@ function checkSource(tag: string, head: string, resume: boolean) {
 }
 
 /** 验证正式包、签名更新归档和清单来自本次构建，记录全部附件的校验值。 */
-function checkArtifacts(version: string, notes: string) {
+function checkArtifacts(version: string, notes: string, previous?: Receipt) {
     // 清单文件名跨版本不变，必须同时核对版本、下载地址、正文和归档大小。
     const dmg = `screen-cut-${version}-arm64.dmg`
     const archive = `screen-cut-${version}-darwin-arm64.tar.gz`
@@ -120,11 +121,18 @@ function checkArtifacts(version: string, notes: string) {
     }
 
     // 上传清单放在最后，Homebrew 仅使用 DMG 的 SHA256。
-    return {
+    const files = {
         [dmg]: fileDigest(`${OUTPUT}/${dmg}`),
         [archive]: fileDigest(`${OUTPUT}/${archive}`),
         [manifest]: fileDigest(`${OUTPUT}/${manifest}`),
     }
+
+    // 续传先比对原始附件，再打开两个包检查实际交付的应用，全程无需重新签名。
+    if (previous && JSON.stringify(previous.files) !== JSON.stringify(files)) {
+        throw new Error('安装包或更新清单已经变化，无法继续原来的发布。')
+    }
+    verifyReleaseSignatures(`${OUTPUT}/${dmg}`, `${OUTPUT}/${archive}`)
+    return files
 }
 
 /** 在本地构建并提交版本变更。构建失败时还原本次写入，不覆盖并发编辑。 */
@@ -143,6 +151,10 @@ function buildRelease(version: string, notes: string, original: string, changelo
         if (changelog !== original) writeFileSync(CHANGELOG, changelog)
         console.log(`正在构建 Screen Cut ${version}…`)
         execFileSync('bun', ['run', 'build'], {
+            env: {
+                ...process.env,
+                SCREEN_CUT_RELEASE: '1',
+            },
             stdio: 'inherit',
         })
         const files = checkArtifacts(version, notes)
@@ -209,6 +221,7 @@ async function release() {
     if (!resume && !config.updates.privateKey && !process.env.MYGO_UPDATER_PRIVATE_KEY) {
         throw new Error('缺少 MyGo 更新签名私钥，请恢复原来的 mygo-update.key。')
     }
+    if (!resume) checkSigningIdentity()
 
     // 中断恢复只能使用上次提交和原来的三个附件。
     const head = git('rev-parse', 'HEAD')
@@ -219,10 +232,8 @@ async function release() {
     if (resume) {
         if (!existsSync(RECEIPT)) throw new Error('本机没有可继续的发布记录。')
         previous = JSON.parse(readFileSync(RECEIPT, 'utf8')) as Receipt
-        const files = checkArtifacts(version, entry.notes)
-        if (previous.commit !== head || JSON.stringify(previous.files) !== JSON.stringify(files)) {
-            throw new Error('源码提交或安装包已经变化，无法继续原来的发布。')
-        }
+        if (previous.commit !== head) throw new Error('源码提交已经变化，无法继续原来的发布。')
+        checkArtifacts(version, entry.notes, previous)
     }
 
     // 确认前只读取远端信息，任何取消都不会修改版本、提交或创建草稿。
