@@ -254,7 +254,7 @@ onMounted(loadPreferences)
                         :model-value="settings.playSound"
                         :icon="Volume2"
                         label="录制提示音"
-                        hint="开始和停止录制时播放提示音。"
+                        hint="开始录制时播放上行音，保存成功后播放下行音。"
                         :disabled="pending"
                         @update:model-value="savePlaySound"
                     />
