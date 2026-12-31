@@ -31,7 +31,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
     private var overlayTimer: DispatchSourceTimer?
 
-    /// 根据实际输出像素和录制帧率计算 HEVC 目标平均码率。
+    /// 根据实际输出像素和录制帧率计算 HEVC 基准码率。
     private static func videoBitrate(_ request: Request, pixels: Int) -> Int {
         // 先算 30 FPS 下的 1080p 档码率，小选区按像素数降低上限。
         let bitrate1080p = min(5_800_000, pixels * 5)
@@ -46,8 +46,41 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             base = max(bitrate1080p, pixels * 3)
         }
 
-        // 所有档位在 60 FPS 下增加一半码率，并保留小选区的录制下限。
-        return max(350_000, request.frameRate == 60 ? base * 3 / 2 : base)
+        // 所有档位在 60 FPS 下增加一半码率。
+        return request.frameRate == 60 ? base * 3 / 2 : base
+    }
+
+    /// 仅在当前尺寸的硬件编码器允许设置全部选项时返回 HEVC 前瞻参数。
+    private static func lookAheadOptions(
+        width: Int,
+        height: Int,
+        encoder: [String: Bool]
+    ) -> [String: Any]? {
+        // 提前分析转场，要求编码器优先保画质。量化参数兼顾滚动小字边缘和静止补帧体积。
+        guard #available(macOS 15.0, *) else { return nil }
+        let options: [String: Any] = [
+            kVTCompressionPropertyKey_SuggestedLookAheadFrameCount as String: 4,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: false,
+            kVTCompressionPropertyKey_SpatialAdaptiveQPLevel as String: kVTQPModulationLevel_Disable,
+            kVTCompressionPropertyKey_MinAllowedFrameQP as String: 11
+        ]
+
+        // 按实际尺寸查询同一硬件编码器。任一选项不可用时沿用基准码率。
+        var supported: CFDictionary?
+        let status = VTCopySupportedPropertyDictionaryForEncoder(
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: encoder as CFDictionary,
+            encoderIDOut: nil,
+            supportedPropertiesOut: &supported
+        )
+        guard status == noErr, let properties = supported as? [String: [String: Any]] else { return nil }
+        for key in options.keys {
+            let access = properties[key]?[kVTPropertyReadWriteStatusKey as String] as? String
+            guard access == kVTPropertyReadWriteStatus_ReadWrite as String else { return nil }
+        }
+        return options
     }
 
     /// 按本次采集帧率配置 HEVC，仅需要叠加输入效果时准备合成缓冲区。
@@ -57,7 +90,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration: SCStreamConfiguration,
         notify: @escaping @Sendable (Update) -> Void
     ) throws {
-        // 限制关键帧间隔，保持采集和写入的色彩空间一致。
+        // 录制时钟和定时终点都使用本次选择的参数。
         sessionID = request.sessionID
         self.notify = notify
         self.filter = filter
@@ -66,21 +99,28 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
         durationLimit = request.durationSeconds > 0
             ? CMTime(value: Int64(request.durationSeconds), timescale: 1)
             : .positiveInfinity
+
+        // 能力查询和写入器使用相同的硬件要求与输出尺寸。
         let width = configuration.width
         let height = configuration.height
-        let settings: [String: Any] = [
+        let encoder = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
+        ]
+
+        // 保持显示顺序写入，按实际提交的帧数限制关键帧间隔。
+        let bitrate = Self.videoBitrate(request, pixels: width * height)
+        let compression: [String: Any] = [
+            AVVideoAverageBitRateKey: max(350_000, bitrate),
+            AVVideoExpectedSourceFrameRateKey: request.frameRate,
+            AVVideoMaxKeyFrameIntervalKey: 120,
+            AVVideoAllowFrameReorderingKey: false
+        ]
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoEncoderSpecificationKey: [
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
-            ],
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: Self.videoBitrate(request, pixels: width * height),
-                AVVideoExpectedSourceFrameRateKey: request.frameRate,
-                AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
-                AVVideoAllowFrameReorderingKey: false
-            ],
+            AVVideoEncoderSpecificationKey: encoder,
+            AVVideoCompressionPropertiesKey: compression,
             AVVideoColorPropertiesKey: [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -88,11 +128,25 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             ]
         ]
 
-        // 第一张实际提交的画面是媒体零点。
+        // 先确认原有参数可用，写入器拒绝新组合时仍能正常录制。
         writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: request.path), fileType: .mp4)
         guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
             throw recordingError("设备无法使用当前 HEVC 编码参数，请降低画质或帧率。")
         }
+
+        // 视频目标码率下调 22%，为音轨和码率波动留出余量，小选区仍保留原有下限。
+        if var options = Self.lookAheadOptions(width: width, height: height, encoder: encoder) {
+            options[AVVideoAverageBitRateKey] = max(350_000, bitrate * 78 / 100)
+            var candidate = settings
+            candidate[AVVideoCompressionPropertiesKey] = compression.merging(options) { _, value in value }
+            if writer.canApply(outputSettings: candidate, forMediaType: .video) {
+                // 采集流在写入器之后创建，仅启用 4 帧前瞻时额外预留两个采集缓冲区。
+                configuration.queueDepth = 7
+                settings = candidate
+            }
+        }
+
+        // 第一张实际提交的画面是媒体零点。
         input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
         // 没有鼠标效果和键帽时保持系统原帧直通。
@@ -143,7 +197,6 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             stats.maxGapUs = max(stats.maxGapUs, Int64((pts - lastTime).seconds * 1_000_000))
         }
         lastTime = pts
-        lastImage = image
         if origin == nil {
             origin = start
             do {
@@ -207,7 +260,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard self.accepting, self.stopTime == nil, self.pausedAt == nil, self.resumedAt == time,
                       self.lastTime < offset, let origin = self.origin, self.input.isReadyForMoreMediaData else { return }
                 let pts = self.lastSubmitted < offset ? offset : CMClockGetTime(CMClockGetHostTimeClock()) - origin
-                if self.append(image, at: pts) { self.lastImage = image }
+                _ = self.append(image, at: pts)
             }
         }
     }
@@ -273,6 +326,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
             return false
         }
         lastSubmitted = pts
+        lastImage = image
         return true
     }
 
@@ -382,6 +436,7 @@ final class VideoWriter: NSObject, SCStreamOutput, SCStreamDelegate {
                 if !warning.isEmpty { report() }
             }
             accepting = false
+            // 停止命令之后仍可能收到停止点之前采集的首帧。
             overlayTimer?.cancel()
             timer?.cancel()
             guard let origin, let stopTime, let lastImage, writer.status == .writing else {

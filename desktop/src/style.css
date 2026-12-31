@@ -127,15 +127,7 @@ svg {
     border-color: transparent;
 }
 
-.record,
-.record:enabled:hover {
-    background: #d63649;
-    color: #fff;
-    border-color: transparent;
-}
-
-.primary:enabled:hover,
-.record:enabled:hover {
+.primary:enabled:hover {
     filter: brightness(1.09);
 }
 

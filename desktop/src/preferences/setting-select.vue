@@ -6,7 +6,7 @@ import type { CSSProperties } from 'vue'
 
 const props = defineProps<{
     label: string
-    options: string[] | Record<string, string>
+    options: Record<string, string>
     disabled?: boolean
     compact?: boolean
 }>()
@@ -18,13 +18,7 @@ const menu = useTemplateRef<HTMLElement>('menu')
 const activeIndex = ref(-1)
 const menuStyle = shallowRef<CSSProperties>()
 const isOpen = computed(() => activeIndex.value >= 0)
-const values = computed(() => (Array.isArray(props.options) ? props.options : Object.keys(props.options)))
-
-/** 普通选项直接显示值，日期和时间格式显示分隔符对应的示例。 */
-function optionLabel(key: string) {
-    // 空字符串也可以代表不使用分隔符。
-    return Array.isArray(props.options) ? key : props.options[key]
-}
+const values = computed(() => Object.keys(props.options))
 
 /** 从当前选中项展开菜单，靠近窗口底部时向上展开。 */
 function openMenu() {
@@ -134,7 +128,7 @@ watch(
         >
             <slot />
             <span class="value">
-                <span class="truncate">{{ optionLabel(value) }}</span>
+                <span class="truncate">{{ options[value] }}</span>
                 <ChevronDown aria-hidden="true" />
             </span>
         </button>
@@ -160,7 +154,7 @@ watch(
                     @mouseenter="activeIndex = index"
                     @click="choose(index)"
                 >
-                    <span class="truncate">{{ optionLabel(item) }}</span>
+                    <span class="truncate">{{ options[item] }}</span>
                     <Check
                         v-if="value === item"
                         aria-hidden="true"

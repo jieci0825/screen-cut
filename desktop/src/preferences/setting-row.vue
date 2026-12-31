@@ -1,24 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-
 import SettingSelect from './setting-select.vue'
 
 import type { Component } from 'vue'
 
-const props = defineProps<{
+defineProps<{
     icon: Component
     label: string
     hint?: string
-    options?: string[] | Record<string, string>
+    options?: Record<string, string>
     segmented?: boolean
     disabled?: boolean
 }>()
 const value = defineModel<string | boolean>()
-const segments = computed(() => {
-    // 预览项沿用文字值，录制参数只提交对应的设置键。
-    if (!Array.isArray(props.options)) return props.options
-    return Object.fromEntries(props.options.map((option) => [option, option]))
-})
 </script>
 
 <template>
@@ -59,7 +52,7 @@ const segments = computed(() => {
                 class="segments"
             >
                 <button
-                    v-for="(option, key) in segments"
+                    v-for="(option, key) in options"
                     :key="key"
                     :aria-pressed="value === key"
                     :disabled="disabled"

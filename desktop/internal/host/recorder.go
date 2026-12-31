@@ -361,7 +361,7 @@ func (d *Desktop) beginRecording(options recording.StartOptions, directory strin
 		// 旧系统无法去掉画面里的原指针，保持原大小以免出现双指针。
 		options.Effects.PointerSize = 100
 	}
-	if _, err = d.sessions.Start(options, name, directory); err != nil {
+	if err := d.sessions.Start(options, name, directory); err != nil {
 		return err
 	}
 

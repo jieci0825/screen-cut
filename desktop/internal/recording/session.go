@@ -135,15 +135,15 @@ func (c *Controller) Snapshot() Snapshot {
 }
 
 // Start 在发起系统调用之前占用录制会话并固定保存目录。
-func (c *Controller) Start(options StartOptions, name, directory string) (Snapshot, error) {
+func (c *Controller) Start(options StartOptions, name, directory string) error {
 	// 来源引用必须来自宿主刚刚读取的列表。
 	if options.SourceID == "" || name == "" {
-		return Snapshot{}, errors.New("请刷新并选择录制目标")
+		return errors.New("请刷新并选择录制目标")
 	}
-	result := make(chan Snapshot, 1)
+	result := make(chan error, 1)
 	c.queue <- func() {
 		if c.view.State != Idle {
-			result <- Snapshot{}
+			result <- errors.New("上一次录制尚未结束")
 			return
 		}
 
@@ -165,14 +165,10 @@ func (c *Controller) Start(options StartOptions, name, directory string) (Snapsh
 			Original:  c.view.Original,
 		}
 		c.publish()
-		result <- c.view
+		result <- nil
 		go c.record(s, options, directory)
 	}
-	view := <-result
-	if view.SessionID == "" {
-		return Snapshot{}, errors.New("上一次录制尚未结束")
-	}
-	return view, nil
+	return <-result
 }
 
 // Update 接受原生端的首帧、进度和来源中断通知。

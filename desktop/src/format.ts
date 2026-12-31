@@ -13,7 +13,7 @@ export function formatTime(us: number, precise = false) {
 }
 
 /** 按文件管理器常用的十进制单位显示体积。 */
-export function formatSize(bytes: number) {
+function formatSize(bytes: number) {
     // 较短的录屏也要显示实际写入量。
     return bytes < 1_000_000 ? Math.round(bytes / 1000) + ' KB' : (bytes / 1_000_000).toFixed(2) + ' MB'
 }

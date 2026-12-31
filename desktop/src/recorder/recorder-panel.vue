@@ -21,13 +21,7 @@ import { desktopApi, events } from '../bridge'
 import { errorMessage, formatDimensions } from '../format'
 import DurationSelect from '../preferences/duration-select.vue'
 import SettingSelect from '../preferences/setting-select.vue'
-import {
-    COUNTDOWN_OPTIONS,
-    estimateOutput,
-    FRAME_RATE_OPTIONS,
-    RESOLUTION_HINTS,
-    RESOLUTION_OPTIONS,
-} from '../recording-options'
+import { COUNTDOWN_OPTIONS, FRAME_RATE_OPTIONS, RESOLUTION_HINTS, RESOLUTION_OPTIONS } from '../recording-options'
 import SelectionOverlay from './selection-overlay.vue'
 import { useCaptureOptions } from './use-capture-options'
 import WindowList from './window-list.vue'
@@ -88,12 +82,17 @@ const { options, switches } = useCaptureOptions(catalog)
 const screen = computed(() => catalog.value?.displays?.find((item) => item.id === displayId.value))
 const selected = computed(() => catalog.value?.windows?.find((item) => item.id === windowId.value))
 const target = computed(() => (mode.value === 'window' ? selected.value : screen.value))
-const output = computed(() => {
-    // 预估尺寸只用于开录前校验，画质选项始终显示中文档位。
+const exceedsLimit = computed(() => {
+    // 缺少来源或选区时尚不能判断，保持开始按钮禁用。
     const source = target.value
     const bounds = mode.value === 'region' ? region.value : source
     if (!source || !bounds || !settings.value || !catalog.value) return
-    return estimateOutput(bounds, source.scale, settings.value.resolution, catalog.value)
+
+    // 其他档位由原生端限制在 2560 × 1440 以内。只有原画需要按偶数像素校验平台上限。
+    if (settings.value.resolution !== 'original') return false
+    const width = Math.ceil((bounds.width * source.scale) / 2) * 2
+    const height = Math.ceil((bounds.height * source.scale) / 2) * 2
+    return Math.max(width, height) > catalog.value.maxEdge || width * height > catalog.value.maxPixels
 })
 const modified = computed(() => {
     const saved = defaults.value
@@ -107,8 +106,8 @@ const modified = computed(() => {
     )
 })
 const canStart = computed(() => {
-    if (loading.value || pending.value || dragging.value || !catalog.value?.granted || !target.value) return false
-    return !!output.value && !output.value.exceedsLimit
+    if (loading.value || pending.value || dragging.value || !catalog.value?.granted) return false
+    return exceedsLimit.value === false
 })
 
 /** 读取可用来源，只在首次打开时应用默认录制方式。 */
@@ -455,7 +454,7 @@ onUnmounted(() => {
         </div>
         <template v-else>
             <p
-                v-if="issue || output?.exceedsLimit"
+                v-if="issue || exceedsLimit"
                 role="alert"
                 class="notice"
             >

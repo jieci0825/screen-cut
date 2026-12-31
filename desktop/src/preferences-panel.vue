@@ -147,103 +147,81 @@ async function loadPreferences() {
     }
 }
 
-/** 仅在宿主注册并保存成功后更新快捷键，允许重试启动时被占用的组合。 */
-async function saveShortcut(action: ShortcutAction, keys: string) {
-    // 每次只修改一个操作，注册失败时继续显示原来的组合。
-    if (!settings.value || pending.value) return
+/** 串行提交偏好设置，失败时还原已在界面即时显示的选项。 */
+async function perform(action: (current: PreferenceView) => Promise<void>) {
+    // 即时生效的控件都替换整个字段，保留原字段即可回退。
+    const current = settings.value
+    if (!current || pending.value) return
+    const previous = { ...current }
     issue.value = ''
     pending.value = true
     try {
+        await action(current)
+    } catch (error) {
+        Object.assign(current, previous)
+        issue.value = errorMessage(error)
+    } finally {
+        pending.value = false
+    }
+}
+
+/** 仅在宿主注册并保存成功后更新快捷键。 */
+function saveShortcut(action: ShortcutAction, keys: string) {
+    // 重新注册成功后清除该组合上次被占用的提示。
+    return perform(async (current) => {
         await desktopApi.setShortcut(action, keys)
-        settings.value.shortcuts[action] = keys
-        settings.value.shortcutIssues[action] = ''
-    } catch (error) {
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+        current.shortcuts[action] = keys
+        current.shortcutIssues[action] = ''
+    })
 }
 
-/** 保存录制提示音，写入失败时将开关恢复到原来的状态。 */
-async function savePlaySound(enabled: unknown) {
-    // 复选框会随点按立即切换，保存期间禁止重复提交。
-    if (!settings.value || pending.value || typeof enabled !== 'boolean') return
-    const previous = settings.value.playSound
-    settings.value.playSound = enabled
-    issue.value = ''
-    pending.value = true
-    try {
-        await desktopApi.setPlaySound(enabled)
-    } catch (error) {
-        settings.value.playSound = previous
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+/** 保存录制提示音开关。 */
+function savePlaySound(enabled: unknown) {
+    // 提示音只接受复选框的布尔值。
+    if (typeof enabled !== 'boolean') return
+    return perform((current) => {
+        current.playSound = enabled
+        return desktopApi.setPlaySound(enabled)
+    })
 }
 
-/** 按已保存的值合并本次修改，写入失败时恢复原来的开关和选项。 */
-async function saveRecording(change: Partial<RecordingDefaults>) {
-    // 开关会在点击时立即切换，保留修改前的值用于回退。
-    if (!settings.value || pending.value) return
-    const previous = settings.value.recording
-    const next = {
-        ...previous,
-        ...change,
-    }
-    settings.value.recording = next
-    issue.value = ''
-    pending.value = true
-    try {
-        await desktopApi.setRecordingDefaults(next)
-    } catch (error) {
-        settings.value.recording = previous
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+/** 保留未调整的录制参数，立即显示本次选择。 */
+function saveRecording(change: Partial<RecordingDefaults>) {
+    // 宿主按整组录制偏好保存。
+    return perform((current) => {
+        const next = {
+            ...current.recording,
+            ...change,
+        }
+        current.recording = next
+        return desktopApi.setRecordingDefaults(next)
+    })
 }
 
 /** 保存成功后让预览和下一次录制使用相同的显示参数。 */
-async function saveEffects(change: Partial<InputEffects>) {
+function saveEffects(change: Partial<InputEffects>) {
     // 保留未调整的选项，失败时继续显示上次保存的值。
-    if (!settings.value || pending.value) return
-    const next = {
-        ...settings.value.effects,
-        ...change,
-    }
-    issue.value = ''
-    pending.value = true
-    try {
+    return perform(async (current) => {
+        const next = {
+            ...current.effects,
+            ...change,
+        }
         await desktopApi.setInputEffects(next)
-        settings.value.effects = next
-    } catch (error) {
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+        current.effects = next
+    })
 }
 
-/** 将文件管理的单项修改合并到已保存的规则，写入失败时还原预览和开关。 */
-async function saveFiles(change: Partial<FileSettings>) {
+/** 将文件管理的单项修改合并到已保存的规则。 */
+function saveFiles(change: Partial<FileSettings>) {
     // 保存位置仍由系统选择器单独管理。
-    if (!settings.value || pending.value) return
-    const previous = settings.value.files
-    const next = {
-        ...previous,
-        ...change,
-    }
-    settings.value.files = next
-    issue.value = ''
-    pending.value = true
-    try {
-        await desktopApi.setFileSettings(next)
-    } catch (error) {
-        settings.value.files = previous
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+    return perform((current) => {
+        const next = {
+            ...current.files,
+            ...change,
+        }
+        current.files = next
+        return desktopApi.setFileSettings(next)
+    })
 }
 
 /** 判断通用设置控件返回的值是否为录制完成后的操作。 */
@@ -252,29 +230,23 @@ function isCompletionAction(value: unknown): value is CompletionAction {
     return typeof value === 'string' && Object.hasOwn(COMPLETION_ACTIONS, value)
 }
 
-/** 操作成功后再更新界面，避免写入失败时显示错误的偏好。 */
-async function perform(action: 'completion' | 'directory' | 'changeDirectory', value?: string | boolean) {
-    // 等待上一次目录操作或偏好写入完成再提交。
-    if (!settings.value || pending.value) return
-    issue.value = ''
-    pending.value = true
-    try {
-        if (action === 'directory') {
-            await desktopApi.openDirectory()
-        } else if (action === 'changeDirectory') {
-            // 系统选择器取消时，重新读取的仍是原来的目录。
-            await desktopApi.changeSaveDirectory(value === true)
-            settings.value = await desktopApi.preferences()
-        } else if (action === 'completion' && isCompletionAction(value)) {
-            // 保存成功后才切换选中项，失败时继续显示之前的操作。
-            await desktopApi.setCompletionAction(value)
-            settings.value.completionAction = value
-        }
-    } catch (error) {
-        issue.value = errorMessage(error)
-    } finally {
-        pending.value = false
-    }
+/** 保存录制完成后执行的操作。 */
+function saveCompletionAction(value: unknown) {
+    // 保存成功后才切换选中项。
+    if (!isCompletionAction(value)) return
+    return perform(async (current) => {
+        await desktopApi.setCompletionAction(value)
+        current.completionAction = value
+    })
+}
+
+/** 更改保存目录后同步宿主的实际选择。 */
+function changeDirectory(reset: boolean) {
+    // 系统选择器取消时，重新读取的仍是原来的目录。
+    return perform(async () => {
+        await desktopApi.changeSaveDirectory(reset)
+        settings.value = await desktopApi.preferences()
+    })
 }
 
 onMounted(loadPreferences)
@@ -492,7 +464,7 @@ onMounted(loadPreferences)
                         hint="所有操作都会保留原始录屏。"
                         :options="COMPLETION_ACTIONS"
                         :disabled="pending"
-                        @update:model-value="perform('completion', $event)"
+                        @update:model-value="saveCompletionAction"
                     />
                 </div>
             </section>
@@ -504,8 +476,8 @@ onMounted(loadPreferences)
                         :directory="settings.directory"
                         :can-reset="settings.canResetDirectory"
                         :pending="pending"
-                        @open="perform('directory')"
-                        @change="perform('changeDirectory', $event)"
+                        @open="perform(() => desktopApi.openDirectory())"
+                        @change="changeDirectory"
                     />
                     <SettingRow
                         :model-value="settings.files.groupByDate"
